@@ -178,6 +178,9 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 and not self._provider.subsetString()
                 and len(self._request.subsetOfAttributes()) > 0
             ):
+                # A column subset (graduated/categorized classification) is not
+                # a full load and must not be written to the shared cache.
+                self._partial_attributes = True
                 idx_required = [idx for idx in self._request.subsetOfAttributes()]
 
                 # The primary key column must be added if it is not present in the field list.
@@ -192,6 +195,7 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                     for idx in idx_required
                 ]
             else:
+                self._partial_attributes = False
                 list_field_names = [
                     field.name() for field in self._provider.fields()
                 ]
@@ -316,19 +320,32 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 return
 
             # A query is only safe to cache into the provider-shared feature
-            # list when it carried no per-request row filter. Otherwise a
-            # filtered render/identify would poison the cache and cap every
-            # later full-extent request to that subset. subsetString() is a
-            # stable provider-level filter (reloadData() clears the cache when
-            # it changes), so it is intentionally not part of this check.
-            # Map-extent / viewport-style loading never writes the shared cache.
+            # list when it carried no per-request row filter and returned the
+            # full geometry and attribute set. Otherwise a filtered render, a
+            # NoGeometry scan, or a single-column classification pass would
+            # poison the cache and cap every later request to that subset.
+            # subsetString() is a stable provider-level filter (reloadData()
+            # clears the cache when it changes), so it is intentionally not
+            # part of this check. Map-extent / viewport-style loading never
+            # writes the shared cache.
+            self._request_no_geometry = (
+                not has_geometry
+                or bool(self._request.flags() & QgsFeatureRequest.Flag.NoGeometry)
+            )
             self._should_cache_features = (
                 not self._use_extent_style_fetch
                 and not getattr(self._provider, "_load_all_rows", False)
                 and self._target_fids is None
                 and self._expression == ""
                 and filter_geom_clause == ""
+                and not self._request_no_geometry
+                and not self._partial_attributes
             )
+            # Feature ids are this fetch's 0-based order. Drop rows left by an
+            # earlier fetch that was closed before it finished, or cache index
+            # N would no longer be feature id N.
+            if self._should_cache_features:
+                self._provider._features = []
             # Accumulate locally; publish only when the cursor is exhausted.
             self._populate_extent_cache = (
                 self._use_extent_style_fetch
@@ -350,11 +367,6 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 if len(where_clause_list) > 1:
                     for clause in where_clause_list[1:]:
                         where_clause += f" and {clause}"
-
-            self._request_no_geometry = (
-                not has_geometry
-                or bool(self._request.flags() & QgsFeatureRequest.Flag.NoGeometry)
-            )
 
             # Geometry projection. For H3 (NUMBER/TEXT) the layer renders the
             # cell boundary, so the WKB comes from H3_CELL_TO_BOUNDARY and the

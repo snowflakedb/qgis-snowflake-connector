@@ -2260,6 +2260,29 @@ class TestFeatureCachePoisoning(unittest.TestCase):
             content,
         )
 
+    def test_cache_gate_rejects_partial_requests(self):
+        """NoGeometry and attribute-subset scans must not fill the shared cache.
+
+        Graduated/categorized classification issues exactly that request, and
+        caching it drops geometry from every later render.
+        """
+        content = self._iterator_content()
+        idx = content.index("self._should_cache_features = (")
+        block = content[idx:idx + 500]
+        self.assertIn("and not self._request_no_geometry", block)
+        self.assertIn("and not self._partial_attributes", block)
+        self.assertLess(
+            content.index("self._request_no_geometry = ("),
+            idx,
+        )
+
+    def test_cacheable_fetch_resets_shared_feature_list(self):
+        """A full load must start from an empty list so index N stays fid N."""
+        content = self._iterator_content()
+        idx = content.index("if self._should_cache_features:")
+        window = content[idx:idx + 250]
+        self.assertIn("self._provider._features = []", window)
+
 
 class TestGeometryTypeCountFilter(unittest.TestCase):
     """Regression: featureCount() and extent() must restrict to the layer's
