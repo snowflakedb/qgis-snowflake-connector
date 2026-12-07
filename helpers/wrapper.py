@@ -22,6 +22,9 @@ def parse_uri(
     load_all_rows = parsed_uri.get("load_all_rows", "") == "1"
     single_geom_layer = parsed_uri.get("single_geom_layer", "") == "1"
     extent_mode = parsed_uri.get("extent_mode", "") == "1"
+    # QGIS expression text for the layer definition query (#138). Already
+    # percent-decoded by decodeUri.
+    subset_filter = parsed_uri.get("filter") or None
 
     # check parsing results
     if not connection_name:
@@ -45,4 +48,5 @@ def parse_uri(
         load_all_rows,
         single_geom_layer,
         extent_mode,
+        subset_filter,
     )

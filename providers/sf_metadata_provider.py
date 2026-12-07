@@ -2,7 +2,7 @@ from typing import Dict
 from qgis.core import QgsProviderMetadata
 
 from ..helpers.utils import decodeUri as du
-from ..helpers.utils import connection_uri_token
+from ..helpers.utils import connection_uri_token, encode_uri_filter_value
 
 from .sf_vector_data_provider import SFVectorDataProvider
 
@@ -57,4 +57,7 @@ class SFMetadataProvider(QgsProviderMetadata):
             uri += " load_all_rows=1"
         if parts.get("single_geom_layer") in ("1", 1, True, "true", "True"):
             uri += " single_geom_layer=1"
+        filter_expr = parts.get("filter") or ""
+        if filter_expr:
+            uri += f" filter={encode_uri_filter_value(filter_expr)}"
         return uri

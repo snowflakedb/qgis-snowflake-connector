@@ -67,6 +67,7 @@ from .helpers.toolbar import (
     connection_context_from_layer,
     selected_snowflake_layers,
     toggle_extent_mode_uri,
+    uri_has_extent_mode,
 )
 from .helpers.utils import ensure_auth_master_password, get_connection_child_groups
 
@@ -239,15 +240,24 @@ class QGISSnowflakeConnectorPlugin(object):
         self.toolbar.setObjectName("SnowflakeConnectorToolbar")
 
         action_specs = [
-            ("Execute SQL...", "execute_sql.svg", self.on_execute_sql),
-            ("Reload from Snowflake", "reload.svg", self.on_reload_from_snowflake),
-            ("Toggle map-extent loading", "extent_mode.svg", self.on_toggle_extent_mode),
-            ("Ask Snowflake (Cortex)...", "ask_cortex.svg", self.on_ask_snowflake),
-            ("Map brief (Cortex)...", "map_brief.svg", self.on_map_brief),
+            ("Execute SQL...", "execute_sql.svg", self.on_execute_sql, None),
+            ("Reload from Snowflake", "reload.svg", self.on_reload_from_snowflake, None),
+            (
+                "Toggle map-extent loading",
+                "extent_mode.svg",
+                self.on_toggle_extent_mode,
+                "Toggle map-extent loading — fetch only the visible map area "
+                "(recommended for large tables)",
+            ),
+            ("Ask Snowflake (Cortex)...", "ask_cortex.svg", self.on_ask_snowflake, None),
+            ("Map brief (Cortex)...", "map_brief.svg", self.on_map_brief, None),
         ]
-        for title, icon_name, slot in action_specs:
+        for title, icon_name, slot, tooltip in action_specs:
             icon = QIcon(os.path.join(_TOOLBAR_ICONS_DIR, icon_name))
             action = QAction(icon, title, self.iface.mainWindow())
+            if tooltip:
+                action.setToolTip(tooltip)
+                action.setStatusTip(tooltip)
             action.triggered.connect(slot)
             self.toolbar.addAction(action)
             self.menu.addAction(action)
@@ -312,13 +322,40 @@ class QGISSnowflakeConnectorPlugin(object):
                 "Select one or more Snowflake layers in the layer tree.",
             )
             return
+        enabled_names = []
+        disabled_names = []
         for layer in layers:
             provider = layer.dataProvider()
             if provider is None:
                 continue
-            new_uri = toggle_extent_mode_uri(provider.dataSourceUri())
+            # Preserve subset filter via dataSourceUri() filter= token (#138).
+            old_uri = provider.dataSourceUri()
+            was_on = uri_has_extent_mode(old_uri)
+            new_uri = toggle_extent_mode_uri(old_uri)
             layer.setDataSource(new_uri, layer.name(), "snowflakedb")
             layer.triggerRepaint()
+            if was_on:
+                disabled_names.append(layer.name())
+            else:
+                enabled_names.append(layer.name())
+        if self.iface is not None:
+            bar = self.iface.messageBar()
+            if enabled_names:
+                bar.pushMessage(
+                    "Map-extent loading on",
+                    "Fetching only the visible map area for: "
+                    + ", ".join(enabled_names),
+                    level=Qgis.MessageLevel.Info,
+                    duration=6,
+                )
+            if disabled_names:
+                bar.pushMessage(
+                    "Map-extent loading off",
+                    "Restored standard loading for: "
+                    + ", ".join(disabled_names),
+                    level=Qgis.MessageLevel.Info,
+                    duration=6,
+                )
 
     def on_ask_snowflake(self):
         try:

@@ -10,6 +10,9 @@ class LargeDatasetChoice(Enum):
     CANCEL = 0
     SAMPLE = 1
     LOAD_ALL = 2
+    # Spatial oversized-table dialog (#135 / #137).
+    SAMPLE_EXTENT = 3
+    EXTENT_MODE = 4
 
 
 def get_proceed_cancel_message_box(title: str, text: str) -> int:
@@ -29,17 +32,51 @@ def get_proceed_cancel_message_box(title: str, text: str) -> int:
         return QtWidgets.QMessageBox.StandardButton.Cancel
 
 
-def get_large_dataset_choice(title: str, text: str) -> LargeDatasetChoice:
-    """Shows a three-option dialog for oversized datasets.
+def get_large_dataset_choice(
+    title: str, text: str, *, spatial: bool = True
+) -> LargeDatasetChoice:
+    """Shows the oversized-dataset dialog.
 
-    Returns one of:
+    When ``spatial`` is True (default), offers four choices:
+    - LargeDatasetChoice.SAMPLE_EXTENT (default) — sample inside the map view
+    - LargeDatasetChoice.EXTENT_MODE — live map-extent loading
+    - LargeDatasetChoice.LOAD_ALL — load the full dataset
     - LargeDatasetChoice.CANCEL
-    - LargeDatasetChoice.SAMPLE (load a random sample up to the row limit)
-    - LargeDatasetChoice.LOAD_ALL (load the full dataset)
+
+    When ``spatial`` is False (attribute-only tables), offers the classic
+    three-button dialog returning SAMPLE / LOAD_ALL / CANCEL.
     """
     message_box = QtWidgets.QMessageBox()
     message_box.setWindowTitle(title)
     message_box.setText(text)
+
+    if spatial:
+        sample_extent_button = message_box.addButton(
+            "Load sample of visible extent",
+            QtWidgets.QMessageBox.ButtonRole.AcceptRole,
+        )
+        extent_mode_button = message_box.addButton(
+            "Load with live map-extent loading",
+            QtWidgets.QMessageBox.ButtonRole.ActionRole,
+        )
+        load_all_button = message_box.addButton(
+            "Load all rows", QtWidgets.QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_button = message_box.addButton(
+            "Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole
+        )
+        message_box.setDefaultButton(sample_extent_button)
+        message_box.exec()
+        clicked = message_box.clickedButton()
+        if clicked == sample_extent_button:
+            return LargeDatasetChoice.SAMPLE_EXTENT
+        if clicked == extent_mode_button:
+            return LargeDatasetChoice.EXTENT_MODE
+        if clicked == load_all_button:
+            return LargeDatasetChoice.LOAD_ALL
+        if clicked == cancel_button:
+            return LargeDatasetChoice.CANCEL
+        return LargeDatasetChoice.CANCEL
 
     sample_button = message_box.addButton(
         "Load sample", QtWidgets.QMessageBox.ButtonRole.AcceptRole
@@ -62,6 +99,45 @@ def get_large_dataset_choice(title: str, text: str) -> LargeDatasetChoice:
     if clicked == cancel_button:
         return LargeDatasetChoice.CANCEL
     return LargeDatasetChoice.CANCEL
+
+
+def large_spatial_dataset_dialog_text(limit_thousands: int, canvas_available: bool) -> str:
+    """Body text for the four-button oversized spatial-table dialog."""
+    sample_note = (
+        f'"Load sample of visible extent" loads a random sample of up to '
+        f"{limit_thousands} thousand rows inside the current map view "
+        "(ST_INTERSECTS + SAMPLE). Panning or zooming re-samples the new view."
+    )
+    if not canvas_available:
+        sample_note = (
+            f'"Load sample of visible extent" will fall back to a whole-table '
+            f"random sample of up to {limit_thousands} thousand rows because "
+            "no map canvas extent is available."
+        )
+    return (
+        "The dataset is too large to load wholesale.\n\n"
+        f"{sample_note}\n\n"
+        '"Load with live map-extent loading" fetches only features in the '
+        "visible map area on every pan/zoom (with a per-request row cap).\n\n"
+        '"Load all rows" loads the full dataset '
+        "(this may be slow and memory-intensive)."
+    )
+
+
+def canvas_extent_available() -> bool:
+    """True when the QGIS map canvas has a usable extent."""
+    try:
+        from qgis.utils import iface
+
+        if iface is None:
+            return False
+        canvas = iface.mapCanvas()
+        if canvas is None:
+            return False
+        extent = canvas.extent()
+        return extent is not None and not extent.isEmpty() and not extent.isNull()
+    except Exception:
+        return False
 
 
 def get_cancel_or_load_all_message_box(title: str, text: str) -> LargeDatasetChoice:

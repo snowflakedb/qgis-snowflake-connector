@@ -12,7 +12,9 @@ from ..helpers.limits import H3_COLUMN_TYPES
 from ..helpers.map_zoom import zoom_canvas_to_layer
 from ..helpers.messages import (
     LargeDatasetChoice,
+    canvas_extent_available,
     get_large_dataset_choice,
+    large_spatial_dataset_dialog_text,
 )
 from ..helpers.utils import (
     connection_uri_token,
@@ -549,6 +551,7 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                     '"Load all rows" will load the full dataset '
                     "(this may be slow and memory-intensive)."
                 ),
+                spatial=False,
             )
             if choice == LargeDatasetChoice.CANCEL:
                 return False
@@ -631,20 +634,24 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                 else:
                     choice = get_large_dataset_choice(
                         "SFConvertColumnToLayerTask Dataset is too large",
-                        (
-                            "The dataset is too large. Please consider using "
-                            '"Execute SQL" to limit the result set.\n\n'
-                            f'"Load sample" will load a random sample of {limit_size // 1000} '
-                            "thousand rows.\n"
-                            '"Load all rows" will load the full dataset '
-                            "(this may be slow and memory-intensive).\n"
-                            'Or right-click the table and choose '
-                            '"Add with map-extent loading".'
+                        large_spatial_dataset_dialog_text(
+                            limit_size // 1000,
+                            canvas_extent_available(),
                         ),
                     )
                     if choice == LargeDatasetChoice.CANCEL:
                         return False
-                    load_all_rows = choice == LargeDatasetChoice.LOAD_ALL
+                    if choice == LargeDatasetChoice.EXTENT_MODE:
+                        effective_extent_mode = True
+                    elif choice == LargeDatasetChoice.LOAD_ALL:
+                        load_all_rows = True
+                    elif choice in (
+                        LargeDatasetChoice.SAMPLE_EXTENT,
+                        LargeDatasetChoice.SAMPLE,
+                    ):
+                        # Limited layer; iterator samples inside the canvas
+                        # extent via ST_INTERSECTS + SAMPLE (#135).
+                        load_all_rows = False
 
         context_information["primary_key"] = prompt_and_get_primary_key(
             context_information=context_information, data_type=self.geom_type

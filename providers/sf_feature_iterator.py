@@ -229,11 +229,12 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                             Qgis.MessageLevel.Info,
                         )
 
-            # Apply the subset string filter. setSubsetString() only stores a
-            # compiler-validated, fully-quoted predicate, so it is safe to
-            # append verbatim here.
-            if self._provider.subsetString():
-                where_clause_list.append(self._provider.subsetString())
+            # Apply the subset string filter. setSubsetString() stores the
+            # compiler-validated, fully-quoted predicate separately from the
+            # user-facing expression, so it is safe to append verbatim here.
+            compiled_subset = self._provider.compiledSubsetString()
+            if compiled_subset:
+                where_clause_list.append(compiled_subset)
 
             # Attribute-only tables (#105) have no geometry column.
             has_geometry = bool(geom_column)
@@ -429,18 +430,22 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
 
             geo_type_for_limit = self._provider._geo_column_type or ""
             if self._use_extent_style_fetch:
-                # Per-request LIMIT for map-extent / limited viewport loading.
-                # With a rectangle the ST_INTERSECTS pushdown already restricts
-                # the result; without one (attribute table) we still cap.
+                # Viewport fetch: ST_INTERSECTS is already in base_query.
+                # Live extent_mode uses LIMIT; limited (sampled) layers use
+                # SAMPLE so the visible extent gets a random subset (#135).
                 limit_n = limit_size_for_type(geo_type_for_limit)
                 self._extent_limit_n = int(limit_n)
-                self.final_query = (
-                    f"select * from ({base_query}) LIMIT {int(limit_n)}"  # nosec B608 - base_query uses quoted identifiers; limit_n is an int
-                )
+                if self._extent_mode:
+                    self.final_query = (
+                        f"select * from ({base_query}) LIMIT {int(limit_n)}"  # nosec B608 - base_query uses quoted identifiers; limit_n is an int
+                    )
+                else:
+                    self.final_query = (
+                        f"select * from ({base_query}) SAMPLE ({int(limit_n)} ROWS)"  # nosec B608 - base_query uses quoted identifiers; limit_n is an int
+                    )
             elif self._provider._is_limited_unordered:
-                # A7: let Snowflake's TABLESAMPLE do the random-sample work
-                # on the already-filtered set instead of sorting the entire
-                # resultset with ORDER BY RANDOM().
+                # A7: whole-table SAMPLE when there is no canvas filterRect
+                # (attribute table, or no map extent available).
                 sample_n = limit_size_for_type(geo_type_for_limit)
                 self.final_query = (
                     f"select * from ({base_query}) SAMPLE ({sample_n} ROWS)"  # nosec B608 - base_query is built from quoted identifiers / validated fragments; sample_n is an int
@@ -481,6 +486,7 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
             expr = self._request.filterExpression()
             if expr is not None:
                 expression = expr.expression() or ""
+        # Cache key uses the user-facing expression (stable across recompile).
         subset = self._provider.subsetString() or ""
         no_geom = bool(
             self._request.flags() & QgsFeatureRequest.Flag.NoGeometry

@@ -810,11 +810,15 @@ class TestPhase3PredicateInjection(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("compile_expression_to_sql(", content)
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("compile_expression_to_sql(subsetstring", body)
         self.assertNotIn("WHERE {subsetstring} LIMIT 0", body)
+        # setSubsetString delegates to the compiler path.
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_import_where_clause_is_guarded(self):
         """SNOW-3712086: the free-text WHERE clause must be validated before it
@@ -1319,11 +1323,14 @@ class TestProviderLifecycle(unittest.TestCase):
         content = (ROOT / "providers" / "sf_vector_data_provider.py").read_text(
             encoding="utf-8"
         )
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("self._feature_count = None", body)
         self.assertIn("self.reloadData()", body)
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_geometry_insert_sql_null_handling(self):
         """get_geometry_insert_sql must return 'NULL' for empty hex strings."""
