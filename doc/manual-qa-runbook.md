@@ -76,6 +76,20 @@ Pass criteria: SRID in target data matches expected source SRID handling.
 
 Pass criteria: no `QgsField` constructor overload error.
 
+### #136 Spatial select by layer / selected-feature geometry
+1. Add a local province/admin polygon layer (or any polygon layer) to the project.
+2. Right-click a large Snowflake spatial table → **Download with spatial filter…**.
+3. Choose **Use layer geometry**, pick the polygon layer, confirm SQL preview shows `ST_INTERSECTS` (not a bbox envelope), OK, and verify only intersecting rows load.
+4. Select one feature on the polygon layer, reopen the dialog, choose **Use geometry of selected features**, confirm the selection count label, and verify the filtered download matches that feature.
+
+Follow-up work for this issue is tracked in [`issue-136-followups.md`](issue-136-followups.md).
+5. With an empty selection and **Selected features** chosen, confirm a clear error and that OK is blocked.
+6. (Optional) Use a very dense polygon; confirm the simplify consent prompt appears when WKT is too large, and that declining leaves a clear error while accepting still loads a layer.
+7. Save the project with the filtered query layer, reopen, and confirm the layer reloads (URI stores the SQL including WKT).
+8. (Optional / GEOGRAPHY) Try a polygon that crosses the antimeridian and confirm Snowflake accepts the predicate or the dialog reports a clear CRS/lon-lat error.
+
+Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly.
+
 ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
 
 - #106 dynamic map-driven query pushdown

@@ -46,6 +46,9 @@ jobs:
       - name: Run map-extent / Cortex / spatial-filter tests
         run: python test/test_extent_mode_and_cortex.py -v
 
+      - name: Run geometry-filter / spatial-select tests
+        run: python test/test_geometry_filter.py -v
+
       - name: Run plugin-improvement tests
         run: python test/test_plugin_improvements.py -v
 

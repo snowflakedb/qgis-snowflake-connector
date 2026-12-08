@@ -243,11 +243,20 @@ class TestSpatialFilterDialog(unittest.TestCase):
         self.assertIn("Draw extent on map", source)
         self.assertIn("QgsMapToolExtent", source)
 
+    def test_dialog_has_layer_geometry_sources(self):
+        source = self._read("dialogs/sf_spatial_filter_dialog.py")
+        self.assertIn("Use layer geometry", source)
+        self.assertIn("Use geometry of selected features", source)
+        self.assertIn("QgsMapLayerComboBox", source)
+        self.assertIn("collect_filter_geometry", source)
+        self.assertIn("_filter_wkt", source)
+
     def test_dialog_uses_st_intersects(self):
         source = self._read("dialogs/sf_spatial_filter_dialog.py")
         self.assertIn("ST_INTERSECTS", source)
         self.assertIn("TO_GEOGRAPHY", source)
         self.assertIn("ST_GEOMETRYFROMWKT", source)
+        self.assertIn("format_wkt_sql_literal", source)
 
     def test_dialog_has_sql_preview(self):
         source = self._read("dialogs/sf_spatial_filter_dialog.py")

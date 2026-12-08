@@ -30,6 +30,7 @@ entities/
 
 helpers/
   sql.py          # quote_identifier, quote_literal, qualified_table_name
+  geometry_filter.py # Layer/selection → WKT for ST_INTERSECTS (#136)
   utils.py        # Settings, auth, URI parsing, dependency install
   mappings.py     # Snowflake type -> QMetaType/QgsWkbTypes maps
   limits.py       # Row-fetch limits (DEFAULT_ROW_LIMIT, H3_ROW_LIMIT)

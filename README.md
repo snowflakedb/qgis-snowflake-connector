@@ -50,7 +50,13 @@ When a non-H3 spatial table exceeds the row cap, the plugin offers four choices:
 Already-open sampled (limited) layers also re-fetch the current map rectangle on pan/zoom instead of serving a sparse global sample. For dense AOIs, prefer live map-extent loading and add `ADD SEARCH OPTIMIZATION ON GEO(<geom_column>)` on the Snowflake table.
 
 ## One-shot spatial filter
-For a filtered download (not live map-extent loading), right-click a spatial table and choose **Download with spatial filter…**. Set the extent from the current map canvas, another project layer, or by drawing a rectangle; optionally add a WHERE clause and a row limit. The dialog previews the `ST_INTERSECTS` SQL. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
+For a filtered download (not live map-extent loading), right-click a spatial table and choose **Download with spatial filter…**. Choose a filter source:
+
+- **Bounding box** — current map canvas, another layer’s envelope, or a rectangle drawn on the map
+- **Layer geometry** — real geometries from a project vector layer (points, lines, or polygons)
+- **Selected features** — only the selected features on that layer
+
+Optionally add a WHERE clause and a row limit. The dialog builds server-side `ST_INTERSECTS` SQL (transforming to WGS84 for GEOGRAPHY/H3, or the column SRID for GEOMETRY). Large filter geometries may be simplified after confirmation so the WKT fits Snowflake’s SQL size limit; boundary matches can then be approximate. The SQL preview elides oversized WKT. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
 
 ## Attribute-only tables
 Tables without a GEOGRAPHY/GEOMETRY/H3 column appear under **Tables (no geometry)** in the Browser. Double-click one to open it as a read-only Snowflake attribute layer (attribute table and filters).
