@@ -35,6 +35,7 @@ class TestProcessingProvider(unittest.TestCase):
         source = self._read("qgis_snowflake_connector_provider.py")
         for algo_class in [
             "ImportFromSnowflakeAlgorithm",
+            "ExtractByLocationAlgorithm",
             "ExecuteSQLAlgorithm",
             "SpatialJoinAlgorithm",
             "BufferTableAlgorithm",
@@ -76,8 +77,24 @@ class TestProcessingAlgorithms(unittest.TestCase):
         self.assertIn("class SpatialJoinAlgorithm", source)
         self.assertIn("spatialjoin", source)
         self.assertIn("ST_INTERSECTS", source)
-        self.assertIn("ST_CONTAINS", source)
-        self.assertIn("ST_WITHIN", source)
+        self.assertIn("from ..helpers.spatial_predicate import PREDICATES", source)
+        predicates = self._read("helpers/spatial_predicate.py")
+        self.assertIn("ST_INTERSECTS", predicates)
+        self.assertIn("ST_CONTAINS", predicates)
+        self.assertIn("ST_WITHIN", predicates)
+        self.assertIn("ST_DWITHIN", predicates)
+
+    def test_extract_by_location_algorithm(self):
+        source = self._read("processing/extract_by_location.py")
+        self.assertIn("class ExtractByLocationAlgorithm", source)
+        self.assertIn("extractbylocation", source)
+        self.assertIn("FILTER_LAYER", source)
+        self.assertIn("SELECTED_ONLY", source)
+        self.assertIn("PREDICATE", source)
+        self.assertIn("collect_filter_geometry", source)
+        self.assertIn("build_spatial_predicate", source)
+        provider = self._read("qgis_snowflake_connector_provider.py")
+        self.assertIn("ExtractByLocationAlgorithm", provider)
 
     def test_buffer_table_algorithm(self):
         source = self._read("processing/buffer_table.py")
@@ -95,6 +112,7 @@ class TestProcessingAlgorithms(unittest.TestCase):
     def test_all_algorithms_have_create_instance(self):
         for filename in [
             "processing/import_from_snowflake.py",
+            "processing/extract_by_location.py",
             "processing/execute_sql.py",
             "processing/spatial_join.py",
             "processing/buffer_table.py",
@@ -253,10 +271,14 @@ class TestSpatialFilterDialog(unittest.TestCase):
 
     def test_dialog_uses_st_intersects(self):
         source = self._read("dialogs/sf_spatial_filter_dialog.py")
-        self.assertIn("ST_INTERSECTS", source)
-        self.assertIn("TO_GEOGRAPHY", source)
-        self.assertIn("ST_GEOMETRYFROMWKT", source)
+        self.assertIn("build_spatial_predicate", source)
+        self.assertIn("predicate_combo", source)
         self.assertIn("format_wkt_sql_literal", source)
+        helper = self._read("helpers/spatial_predicate.py")
+        self.assertIn("ST_INTERSECTS", helper)
+        self.assertIn("TO_GEOGRAPHY", helper)
+        self.assertIn("ST_GEOMETRYFROMWKT", helper)
+        self.assertIn("ST_DWITHIN", helper)
 
     def test_dialog_has_sql_preview(self):
         source = self._read("dialogs/sf_spatial_filter_dialog.py")

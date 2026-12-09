@@ -500,35 +500,149 @@ class TestSpatialFilterDialogSource(unittest.TestCase):
         self.assertIn('geo_column_type == "GEOMETRY"', source)
         self.assertIn("fromEpsgId", source)
 
+    def test_extent_transforms_to_target_crs(self):
+        source = self._read()
+        self.assertIn("def _transform_extent_to_target_crs", source)
+        self.assertNotIn("_transform_extent_to_wgs84", source)
+        self.assertIn("self._target_crs()", source)
+        self.assertIn("_update_extent_labels", source)
+        self.assertIn("xmin_label", source)
+
+    def test_dialog_has_predicate_picker(self):
+        source = self._read()
+        self.assertIn("predicate_combo", source)
+        self.assertIn("distance_spin", source)
+        self.assertIn("build_spatial_predicate", source)
+        self.assertIn("ST_DWITHIN requires a Distance", source)
+
     def test_validate_requires_geometry_when_selected(self):
         source = self._read()
         self.assertIn("No filter geometry", source)
         self.assertIn("_uses_geometry_source", source)
 
 
+class TestSpatialPredicateHelper(unittest.TestCase):
+    """Unit tests for helpers.spatial_predicate.build_spatial_predicate."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        path = ROOT / "helpers" / "spatial_predicate.py"
+        spec = importlib.util.spec_from_file_location(
+            "spatial_predicate_under_test", path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def _literal(self, wkt, preview=False):
+        gf = _load_geometry_filter_with_qgis_stubs(self)
+        return gf.format_wkt_sql_literal(wkt, preview=preview)
+
+    def test_geography_intersects(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "GEOGRAPHY", 4326, predicate="ST_INTERSECTS"
+        )
+        self.assertEqual(sql, f"ST_INTERSECTS(GEOM, TO_GEOGRAPHY({lit}))")
+
+    def test_geometry_contains_with_srid(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "GEOMETRY", 3857, predicate="ST_CONTAINS"
+        )
+        self.assertEqual(
+            sql, f"ST_CONTAINS(GEOM, ST_GEOMETRYFROMWKT({lit}, 3857))"
+        )
+
+    def test_geometry_within_without_srid(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "GEOMETRY", 0, predicate="ST_WITHIN"
+        )
+        self.assertEqual(sql, f"ST_WITHIN(GEOM, ST_GEOMETRYFROMWKT({lit}))")
+
+    def test_h3_intersects(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "NUMBER", 4326, predicate="ST_INTERSECTS"
+        )
+        self.assertEqual(
+            sql,
+            f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY(GEOM), TO_GEOGRAPHY({lit}))",
+        )
+
+    def test_dwithin_geography(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM",
+            lit,
+            "GEOGRAPHY",
+            4326,
+            predicate="ST_DWITHIN",
+            distance=100.5,
+        )
+        self.assertEqual(
+            sql, f"ST_DWITHIN(GEOM, TO_GEOGRAPHY({lit}), 100.5)"
+        )
+
+    def test_dwithin_requires_positive_distance(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        for bad in (None, 0, -1, "x"):
+            with self.assertRaises(ValueError):
+                self.mod.build_spatial_predicate(
+                    "GEOM",
+                    lit,
+                    "GEOGRAPHY",
+                    4326,
+                    predicate="ST_DWITHIN",
+                    distance=bad,
+                )
+
+    def test_unknown_predicate_raises(self):
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        with self.assertRaises(ValueError):
+            self.mod.build_spatial_predicate(
+                "GEOM", lit, "GEOGRAPHY", 4326, predicate="ST_OVERLAPS"
+            )
+
+    def test_bbox_geometry_srid_ends_with_srid(self):
+        """P0: GEOMETRY bbox WKT is wrapped with the column SRID."""
+        lit = self._literal(
+            "POLYGON((0.0 0.0, 1000.0 0.0, 1000.0 1000.0, 0.0 1000.0, 0.0 0.0))"
+        )
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "GEOMETRY", 3857, predicate="ST_INTERSECTS"
+        )
+        self.assertIn(", 3857)", sql)
+        self.assertIn("ST_GEOMETRYFROMWKT(", sql)
+        self.assertTrue(sql.startswith("ST_INTERSECTS("))
+
+
 class TestSpatialPredicateSqlShapes(unittest.TestCase):
-    """Verify predicate SQL shapes via a minimal dialog stand-in."""
+    """Verify predicate SQL shapes via the shared helper."""
 
     def setUp(self):
         self.mod = _load_geometry_filter_with_qgis_stubs(self)
+        import importlib.util
+
+        path = ROOT / "helpers" / "spatial_predicate.py"
+        spec = importlib.util.spec_from_file_location(
+            "spatial_predicate_shapes", path
+        )
+        self.pred = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.pred)
 
     def _predicate(self, geo_column_type, srid, wkt, preview=False):
-        # Mirror SFSpatialFilterDialog._spatial_predicate without Qt.
         literal = self.mod.format_wkt_sql_literal(wkt, preview=preview)
-        quoted_geom = "GEOM"
-        if geo_column_type == "GEOMETRY":
-            if srid:
-                return (
-                    f"ST_INTERSECTS({quoted_geom}, "
-                    f"ST_GEOMETRYFROMWKT({literal}, {int(srid)}))"
-                )
-            return f"ST_INTERSECTS({quoted_geom}, ST_GEOMETRYFROMWKT({literal}))"
-        if geo_column_type in ("NUMBER", "TEXT"):
-            return (
-                f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY({quoted_geom}), "
-                f"TO_GEOGRAPHY({literal}))"
-            )
-        return f"ST_INTERSECTS({quoted_geom}, TO_GEOGRAPHY({literal}))"
+        return self.pred.build_spatial_predicate(
+            "GEOM",
+            literal,
+            geo_column_type,
+            srid,
+            predicate="ST_INTERSECTS",
+        )
 
     def test_geography_predicate(self):
         sql = self._predicate("GEOGRAPHY", 4326, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")

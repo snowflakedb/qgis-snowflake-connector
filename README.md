@@ -52,11 +52,13 @@ Already-open sampled (limited) layers also re-fetch the current map rectangle on
 ## One-shot spatial filter
 For a filtered download (not live map-extent loading), right-click a spatial table and choose **Download with spatial filter…**. Choose a filter source:
 
-- **Bounding box** — current map canvas, another layer’s envelope, or a rectangle drawn on the map
+- **Bounding box** — current map canvas, another layer’s envelope, or a rectangle drawn on the map (coordinates are transformed to the Snowflake column CRS; for `GEOMETRY` that is the column SRID, otherwise EPSG:4326)
 - **Layer geometry** — real geometries from a project vector layer (points, lines, or polygons)
 - **Selected features** — only the selected features on that layer
 
-Optionally add a WHERE clause and a row limit. The dialog builds server-side `ST_INTERSECTS` SQL (transforming to WGS84 for GEOGRAPHY/H3, or the column SRID for GEOMETRY). Large filter geometries may be simplified after confirmation so the WKT fits Snowflake’s SQL size limit; boundary matches can then be approximate. The SQL preview elides oversized WKT. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
+Choose a spatial predicate (`ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, or `ST_DWITHIN` with a distance). Optionally add a WHERE clause and a row limit. The dialog builds server-side SQL (transforming to WGS84 for GEOGRAPHY/H3, or the column SRID for GEOMETRY). Large filter geometries may be simplified after confirmation so the WKT fits Snowflake’s SQL size limit; boundary matches can then be approximate. The SQL preview elides oversized WKT. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
+
+The same filter is available as **Processing Toolbox → Snowflake → Extract Snowflake table by location** for models and batch runs (output is a local feature sink).
 
 ## Attribute-only tables
 Tables without a GEOGRAPHY/GEOMETRY/H3 column appear under **Tables (no geometry)** in the Browser. Double-click one to open it as a read-only Snowflake attribute layer (attribute table and filters).

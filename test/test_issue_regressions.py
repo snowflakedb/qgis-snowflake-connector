@@ -829,11 +829,14 @@ class TestPhase3PredicateInjection(unittest.TestCase):
         self.assertIn("predicate_has_statement_breakers", content)
         self.assertIn("QgsProcessingException", content)
         guard_idx = content.index("predicate_has_statement_breakers(where)")
-        append_idx = content.index('sql += f" WHERE {where}"')
+        append_idx = content.index('conditions.append(f"({where})")')
         self.assertLess(
             guard_idx, append_idx,
             "WHERE clause must be validated before being appended",
         )
+        # Combined WHERE is only built after the user clause is guarded.
+        join_idx = content.index('sql += " WHERE " + " AND ".join(conditions)')
+        self.assertLess(guard_idx, join_idx)
 
     def test_spatial_filter_where_clause_is_guarded(self):
         """Spatial-filter free-text WHERE must be validated before it is

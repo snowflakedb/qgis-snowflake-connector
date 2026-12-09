@@ -12,6 +12,7 @@ __init__.py                          # classFactory entry point, dependency chec
 qgis_snowflake_connector.py          # Plugin class (initGui / unload / update check)
 qgis_snowflake_connector_algorithm.py # "Export to Snowflake" processing algorithm
 qgis_snowflake_connector_provider.py  # Processing provider registration
+processing/                           # Import, Extract-by-location, SQL, join, buffer, H3
 
 managers/
   sf_connection_manager.py           # Singleton Snowflake connection pool
@@ -30,7 +31,8 @@ entities/
 
 helpers/
   sql.py          # quote_identifier, quote_literal, qualified_table_name
-  geometry_filter.py # Layer/selection → WKT for ST_INTERSECTS (#136)
+  geometry_filter.py # Layer/selection → WKT for spatial filter (#136)
+  spatial_predicate.py # Shared ST_* predicate builder (dialog + Processing)
   utils.py        # Settings, auth, URI parsing, dependency install
   mappings.py     # Snowflake type -> QMetaType/QgsWkbTypes maps
   limits.py       # Row-fetch limits (DEFAULT_ROW_LIMIT, H3_ROW_LIMIT)
@@ -48,6 +50,7 @@ dialogs/
   sf_connection_string_dialog.py     # Connection settings (auth, key pair, SSO)
   sf_data_source_manager_widget.py   # Data Source Manager tab
   sf_sql_query_dialog.py             # SQL query execution dialog
+  sf_spatial_filter_dialog.py        # Download with spatial filter (#136)
   sf_ask_dialog.py                   # Ask Snowflake (Cortex) question -> SQL
   sf_map_brief_dialog.py             # Map brief (Cortex)
   sf_new_table_dialog.py / sf_new_schema_dialog.py

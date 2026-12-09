@@ -123,6 +123,14 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             self.OUTPUT, self.tr("Output layer"),
         ))
 
+    def _extra_where(self, parameters, context, feedback, geo_column_type, srid):
+        """Optional spatial (or other) WHERE fragment AND-combined with the user WHERE.
+
+        Subclasses override this. The returned string must be a single boolean
+        SQL predicate with no leading WHERE. Default is no extra filter.
+        """
+        return ""
+
     def processAlgorithm(self, parameters, context, feedback):
         from ..helpers.data_base import (
             get_geo_column_type,
@@ -177,6 +185,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             f"geometry types={geo_types or 'unknown'}"
         )
 
+        extra_where = self._extra_where(
+            parameters, context, feedback, geo_column_type, srid
+        )
+
         fq_table = f"{quote_identifier(schema)}.{quote_identifier(table)}"
 
         col_query = (
@@ -228,6 +240,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             sql = f"SELECT {select_cols}, {geo_select} FROM {fq_table}"  # nosec B608 - select_cols and fq_table built from quote_identifier; geo_select uses quote_identifier
         else:
             sql = f"SELECT {geo_select} FROM {fq_table}"  # nosec B608 - fq_table and geo_select built from quote_identifier
+
+        conditions = []
+        if extra_where:
+            conditions.append(f"({extra_where})")
         if where:
             if predicate_has_statement_breakers(where):
                 raise QgsProcessingException(
@@ -235,7 +251,9 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
                     "(comments, statement terminators, or set operators such "
                     "as UNION). Please provide a single boolean predicate."
                 )
-            sql += f" WHERE {where}"
+            conditions.append(f"({where})")
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         if limit > 0:
             sql += f" LIMIT {limit}"
 

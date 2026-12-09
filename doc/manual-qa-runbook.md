@@ -81,14 +81,17 @@ Pass criteria: no `QgsField` constructor overload error.
 2. Right-click a large Snowflake spatial table → **Download with spatial filter…**.
 3. Choose **Use layer geometry**, pick the polygon layer, confirm SQL preview shows `ST_INTERSECTS` (not a bbox envelope), OK, and verify only intersecting rows load.
 4. Select one feature on the polygon layer, reopen the dialog, choose **Use geometry of selected features**, confirm the selection count label, and verify the filtered download matches that feature.
-
-Follow-up work for this issue is tracked in [`issue-136-followups.md`](issue-136-followups.md).
 5. With an empty selection and **Selected features** chosen, confirm a clear error and that OK is blocked.
 6. (Optional) Use a very dense polygon; confirm the simplify consent prompt appears when WKT is too large, and that declining leaves a clear error while accepting still loads a layer.
 7. Save the project with the filtered query layer, reopen, and confirm the layer reloads (URI stores the SQL including WKT).
 8. (Optional / GEOGRAPHY) Try a polygon that crosses the antimeridian and confirm Snowflake accepts the predicate or the dialog reports a clear CRS/lon-lat error.
+9. **P0 / GEOMETRY bbox SRID:** on a non-4326 `GEOMETRY` table (e.g. SRID 3857), choose **Bounding box**, use canvas or draw extent, confirm the extent labels show `EPSG:3857` (or the column CRS) and the SQL preview wraps WKT with `ST_GEOMETRYFROMWKT(..., 3857)` using projected coordinates (not degrees).
+10. **P1 / predicates:** in the dialog, switch the predicate combo through Intersects / Contains / Within / Within distance; confirm the SQL preview updates. For Within distance, leave Distance at 0 and confirm OK is blocked; set a positive distance and confirm `ST_DWITHIN(..., <distance>)` appears.
+11. **P1 / Processing:** open **Processing Toolbox → Snowflake → Extract Snowflake table by location**. Run it against a CARTO / `SNOWFLAKE` sample table with a memory polygon filter layer (once with all features, once with selected-only). Confirm the output sink has only matching rows.
 
-Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly.
+Remaining follow-ups (temp-table fallback, UX polish) are tracked in [`issue-136-followups.md`](issue-136-followups.md).
+
+Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly; bbox extents match the column CRS; dialog and Processing share the four predicates.
 
 ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
 
