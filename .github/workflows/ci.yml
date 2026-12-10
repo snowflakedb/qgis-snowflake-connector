@@ -9,6 +9,9 @@ on:
 jobs:
   lint-and-test:
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -93,17 +96,7 @@ jobs:
               set -euo pipefail
               echo "QGIS version:"
               qgis --version || true
-              python3 - <<'"'"'PY'"'"'
-              import os, sys
-              # Prefer QGIS bundled Python path when present.
-              print("python:", sys.executable, sys.version)
-              try:
-                  from qgis.core import Qgis
-                  print("PyQGIS:", Qgis.QGIS_VERSION)
-              except Exception as exc:
-                  print("PyQGIS import failed:", exc)
-                  sys.exit(1)
-              PY
+              python3 -c "import sys; print(sys.version); from qgis.core import Qgis; print(\"PyQGIS:\", Qgis.QGIS_VERSION)"
               # Metadata / init validation does not need a live snowflake connector.
               python3 test/test_init.py -v
               python3 test/test_translations.py -v || true
