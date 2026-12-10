@@ -74,6 +74,7 @@ from .helpers.utils import ensure_auth_master_password, get_connection_child_gro
 
 from .local_grid import crs_resolver as local_grid_crs
 from .local_grid.project_crs import handle_layers_added
+from .local_grid.sharing.load_tracker import ProjectLoadTracker
 
 from qgis.gui import QgsGui
 
@@ -101,6 +102,7 @@ class QGISSnowflakeConnectorPlugin(object):
         self.actions = []
         self.agent_action = None
         self.agent_dock = None
+        self._load_tracker = None
         self.mine_map_actions = []
 
     def initProcessing(self):
@@ -353,6 +355,7 @@ class QGISSnowflakeConnectorPlugin(object):
             )
 
         self._set_project_storage(local_grid_crs.is_enabled())
+        self._load_tracker = ProjectLoadTracker(QgsProject.instance())
         QgsProject.instance().layersAdded.connect(self._on_layers_added)
 
     def _set_project_storage(self, enabled: bool) -> None:
@@ -413,7 +416,7 @@ class QGISSnowflakeConnectorPlugin(object):
         if local_grid_crs.is_enabled():
             from .local_grid.sharing.ui import apply_default_styles
 
-            apply_default_styles(layers, QgsProject.instance())
+            apply_default_styles(layers, self._load_tracker.loading)
 
     def _selected_layers(self):
         if self.iface is None:
@@ -578,6 +581,9 @@ class QGISSnowflakeConnectorPlugin(object):
                 QgsProject.instance().layersAdded.disconnect(self._on_layers_added)
             except (TypeError, RuntimeError):  # not connected
                 pass
+            if self._load_tracker is not None:
+                self._load_tracker.disconnect()
+                self._load_tracker = None
             if self.agent_dock is not None:
                 self.agent_dock.cancel_tasks()
                 self.iface.removeDockWidget(self.agent_dock)

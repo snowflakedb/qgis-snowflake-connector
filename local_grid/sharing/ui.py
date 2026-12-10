@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from qgis.core import Qgis
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -284,14 +286,14 @@ def load_shared_style(parent, layer) -> bool:
     return True
 
 
-def apply_default_styles(layers, project) -> None:
+def apply_default_styles(layers, project_loading: bool = False) -> None:
     """Apply the shared default style to new layers when the connection opted in.
 
-    Skipped while a saved project is opening (it already carries its styles).
+    Skipped while a project is loading (the project file already carries its styles).
     """
     from qgis.PyQt.QtXml import QDomDocument
 
-    if project.fileName():
+    if project_loading:
         return
     for layer in layers:
         try:
@@ -442,8 +444,16 @@ class SaveProjectDialog(QDialog):
         return project_store.build_uri(target[0], target[1], self.name.text()) if target else ""
 
 
+def open_project_file() -> str:
+    """Path of the saved local project file, or ``""`` (unsaved or Snowflake-stored)."""
+    from qgis.core import QgsProject
+
+    path = QgsProject.instance().fileName()
+    return path if path and os.path.isfile(path) else ""
+
+
 class ShareProjectDialog(QDialog):
-    """Promote the bundled template or a ``.qgz`` file to the shared location."""
+    """Promote the open project, the bundled template or a project file."""
 
     def __init__(self, parent=None):
         super().__init__(parent or _main_window())
@@ -452,7 +462,14 @@ class ShareProjectDialog(QDialog):
         self.name = QLineEdit()
         self.use_bundled = QRadioButton("Bundled Drill and Blast template")
         self.use_file = QRadioButton("A .qgz project file")
-        self.use_bundled.setChecked(True)
+        self.use_open = QRadioButton("The open project (as last saved)")
+        self._open_path = open_project_file()
+        self.use_open.setEnabled(bool(self._open_path))
+        if self._open_path:
+            self.use_open.setToolTip(self._open_path)
+            self.use_open.setChecked(True)
+        else:
+            self.use_bundled.setChecked(True)
         self.path = QLineEdit()
         browse = QPushButton("Browse...")
         browse.clicked.connect(self._browse)
@@ -464,7 +481,14 @@ class ShareProjectDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
-        for widget in (self.use_bundled, self.use_file, self.path, browse, buttons):
+        for widget in (
+            self.use_open,
+            self.use_bundled,
+            self.use_file,
+            self.path,
+            browse,
+            buttons,
+        ):
             layout.addWidget(widget)
 
     def exec(self) -> int:
@@ -479,6 +503,8 @@ class ShareProjectDialog(QDialog):
             self.use_file.setChecked(True)
 
     def source_path(self) -> str:
+        if self.use_open.isChecked():
+            return self._open_path
         if self.use_bundled.isChecked():
             return catalog.project_template_path(catalog.project_template_ids()[0])
         return self.path.text().strip()
@@ -489,7 +515,7 @@ class ShareProjectDialog(QDialog):
 
 
 def share_project(iface) -> None:
-    """Upload a template or project file; the open project is left untouched."""
+    """Upload the saved open project, a template or a project file; the open project is not repointed."""
     from .project_storage import upload_project
 
     parent = iface.mainWindow()

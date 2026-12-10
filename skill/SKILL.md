@@ -128,6 +128,7 @@ For deep dives into specific subsystems, see the companion files:
 - [connection-manager.md](connection-manager.md) -- Connection lifecycle, auth types, reconnect, QUERY_TAG telemetry
 - [data-providers.md](data-providers.md) -- Provider hierarchy, fields, features, H3 conversion
 - [export-algorithm.md](export-algorithm.md) -- Export to Snowflake, H3-aware export, VARIANT handling
+- [sharing.md](sharing.md) -- Shared styles and Snowflake project storage (mine grids)
 - [troubleshooting.md](troubleshooting.md) -- Common errors, debugging strategies, known issues
 
 ## Testing

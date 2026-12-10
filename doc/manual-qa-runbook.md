@@ -156,11 +156,11 @@ Builds on batches 1-4. Use a trial account with a role that can create a table a
 3. On a second machine/role: **Load shared style...** lists the styles with author and updated time; **Apply** restyles the layer. A read-only role can load but gets a clear error on save.
 4. Native route: Layer Properties → Style → Save as Default → *Database* saves to the same table. Native *Load from database* showing an empty list is expected (see the spike).
 5. Tamper check: set a row's `QML` to include `<actionsetting .../>` and load it: it is refused, nothing is applied.
-6. Default autoload: enable the checkbox in Sharing setup, add the table again: the default style is applied and no query runs when it is off. Opening a saved project keeps its own styles.
+6. Default autoload: enable the checkbox in Sharing setup, add the table again: the default style is applied and no query runs when it is off. Opening a saved project keeps its own styles (the default is not applied during the load), while adding the table to an already saved project applies it.
 7. **Project → Save To → Snowflake...**: pick the location and a name. A `.qgz` appears on the stage and a catalog row is added. **Open From → Snowflake...** on another machine with a same-named connection opens it with imagery re-signing (`snowflake-imagery://`) and styles intact; layers reference `connection_name=`, never `authcfg=`.
 8. Save again after someone else saved: a prompt names the author and time and asks before overwriting; **No** keeps theirs. Saving over an existing name you never opened also asks.
 9. A project with a password or a pre-signed URL in a layer source is refused with the names of the offending settings.
-10. **Share project template...** uploads the bundled Drill and Blast template (or a `.qgz`) under a new name without changing the open project.
+10. **Share project template...** uploads the open project as last saved (preselected when it is a saved local file), the bundled Drill and Blast template, or a `.qgz` under a new name without changing the open project.
 11. Live-only checks: stage `PUT`/`GET` over your network, role grants (viewer cannot write), and the shared default style loading through QGIS' own hook on a real layer.
 
 Pass criteria: a style saved on one machine loads on another; a project round-trips through Snowflake with imagery and styles; no secrets in anything stored; nothing is overwritten silently; everything is hidden when mine grids are off.

@@ -44,6 +44,57 @@ def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+def _load_plugin_package():
+    """Import the plugin as package ``sfplug`` with Snowflake-dependent modules stubbed.
+
+    ``service`` and ``helpers.utils`` pull in ``snowflake.connector``, which is
+    not installed in CI; the sharing UI and style hooks only need the stubbed
+    names below.
+    """
+    import importlib
+    import importlib.util
+    import types
+
+    if "sfplug.local_grid.sharing.ui" in sys.modules:
+        return sys.modules["sfplug"]
+    spec = importlib.util.spec_from_file_location(
+        "sfplug", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+    )
+    package = importlib.util.module_from_spec(spec)
+    sys.modules["sfplug"] = package
+    spec.loader.exec_module(package)
+
+    service = types.ModuleType("sfplug.local_grid.sharing.service")
+    service.STORES = {}
+    service.AUTO_DEFAULT = {}
+    service.layer_style_store = lambda layer: service.STORES.get(layer.name())
+    service.style_store_for_uri = lambda uri: service.STORES.get(uri)
+    service.auto_default_enabled = lambda connection: service.AUTO_DEFAULT.get(connection, False)
+    service.connection_names = lambda: []
+    sys.modules[service.__name__] = service
+
+    utils = types.ModuleType("sfplug.helpers.utils")
+    utils.decodeUri = lambda uri: {"connection_name": "conn"}
+    utils.connection_uri_token = lambda *a, **k: ""
+    utils.encode_uri_filter_value = lambda *a, **k: ""
+    sys.modules[utils.__name__] = utils
+
+    provider = types.ModuleType("sfplug.providers.sf_vector_data_provider")
+    provider.SFVectorDataProvider = type(
+        "SFVectorDataProvider",
+        (),
+        {
+            "providerKey": staticmethod(lambda: "snowflakedb"),
+            "description": staticmethod(lambda: "Snowflake"),
+            "createProvider": staticmethod(lambda *a, **k: None),
+        },
+    )
+    sys.modules[provider.__name__] = provider
+
+    importlib.import_module("sfplug.local_grid.sharing.ui")
+    return package
+
+
 class TestLocation(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(location.parse_location("DB.SCH"), ("DB", "SCH"))
@@ -488,6 +539,7 @@ class TestWiring(unittest.TestCase):
         self.assertIn("self._set_project_storage(enabled)", text)
         self.assertIn("self._set_project_storage(False)", text)
         self.assertIn("apply_default_styles", text)
+        self.assertIn("ProjectLoadTracker", text)
         self.assertIn("open_sharing_setup", text)
         self.assertIn("share_project_template", text)
 
@@ -582,6 +634,156 @@ class TestQgisSharing(unittest.TestCase):
             self.assertEqual(reopened.title(), "shared title")
         finally:
             registry.unregisterProjectStorage(storage)
+
+    def _write_project_with_layer(self, tmp):
+        from qgis.core import (
+            QgsCoordinateTransformContext,
+            QgsProject,
+            QgsVectorFileWriter,
+            QgsVectorLayer,
+        )
+
+        memory = QgsVectorLayer("Point?crs=epsg:4326", "m", "memory")
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = "GPKG"
+        gpkg = os.path.join(tmp, "a.gpkg")
+        QgsVectorFileWriter.writeAsVectorFormatV3(
+            memory, gpkg, QgsCoordinateTransformContext(), options
+        )
+        project = QgsProject()
+        project.addMapLayer(QgsVectorLayer(gpkg, "a", "ogr"))
+        path = os.path.join(tmp, "t.qgz")
+        self.assertTrue(project.write(path))
+        return path
+
+    def test_load_tracker_separates_project_load_from_interactive_add(self):
+        from qgis.core import QgsProject, QgsVectorLayer
+
+        _load_plugin_package()
+        from sfplug.local_grid.sharing.load_tracker import ProjectLoadTracker
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = self._write_project_with_layer(tmp.name)
+
+        project = QgsProject()
+        tracker = ProjectLoadTracker(project)
+        seen = []
+        project.layersAdded.connect(lambda layers: seen.append(tracker.loading))
+        self.assertTrue(project.read(path))
+        self.assertEqual(seen, [True])
+        self.assertFalse(tracker.loading)
+
+        project.addMapLayer(QgsVectorLayer("Point?crs=epsg:4326", "z", "memory"))
+        self.assertEqual(seen, [True, False])
+
+        tracker.disconnect()
+        tracker.disconnect()  # idempotent
+
+    def test_apply_default_styles_with_fake_store(self):
+        from qgis.core import QgsVectorLayer
+        from qgis.PyQt.QtXml import QDomDocument
+
+        _load_plugin_package()
+        from sfplug.local_grid.sharing import service, ui
+
+        source = QgsVectorLayer("Point?crs=epsg:4326&field=DEVIATION:double", "src", "memory")
+        document = QDomDocument()
+        source.exportNamedStyle(document)
+        qml = style_store.validate_qml(document.toString())
+        rows = [(1, "Std", "", "ANA", "t", True, qml)]
+        store = style_store.StyleStore(FakeStyleExecutor(rows), LOCATION, *IDENTITY)
+
+        def new_layer():
+            layer = QgsVectorLayer("Point?crs=epsg:4326&field=DEVIATION:double", "t", "memory")
+            self.assertTrue(layer.isValid())
+            layer.repainted = 0
+            layer.triggerRepaint = lambda: setattr(layer, "repainted", layer.repainted + 1)
+            return layer
+
+        service.STORES.clear()
+        service.AUTO_DEFAULT.clear()
+        self.addCleanup(service.STORES.clear)
+        self.addCleanup(service.AUTO_DEFAULT.clear)
+
+        layer = new_layer()
+        ui.apply_default_styles([layer])  # no store: untouched
+        self.assertEqual(layer.repainted, 0)
+
+        service.STORES["t"] = store
+        ui.apply_default_styles([layer])  # connection not opted in
+        self.assertEqual(layer.repainted, 0)
+
+        service.AUTO_DEFAULT["conn"] = True
+        ui.apply_default_styles([layer], project_loading=True)  # project load: skipped
+        self.assertEqual(layer.repainted, 0)
+        ui.apply_default_styles([layer])
+        self.assertEqual(layer.repainted, 1)
+
+    def test_open_project_file_is_the_saved_local_project(self):
+        from qgis.core import QgsProject
+
+        _load_plugin_package()
+        from sfplug.local_grid.sharing import ui
+
+        project = QgsProject.instance()
+        original = project.fileName()
+        self.addCleanup(project.setFileName, original)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        saved = os.path.join(tmp.name, "pit.qgz")
+        with open(saved, "wb") as handle:
+            handle.write(b"x")
+
+        project.setFileName(saved)
+        self.assertEqual(ui.open_project_file(), saved)
+        project.setFileName(os.path.join(tmp.name, "missing.qgz"))
+        self.assertEqual(ui.open_project_file(), "")
+        project.setFileName("")
+        self.assertEqual(ui.open_project_file(), "")
+
+    def test_apply_default_styles_never_raises(self):
+        from qgis.core import QgsVectorLayer
+
+        _load_plugin_package()
+        from sfplug.local_grid.sharing import service, ui
+
+        class Broken:
+            def default(self):
+                raise RuntimeError("no connection")
+
+        service.STORES["t"] = Broken()
+        service.AUTO_DEFAULT["conn"] = True
+        self.addCleanup(service.STORES.clear)
+        self.addCleanup(service.AUTO_DEFAULT.clear)
+        ui.apply_default_styles([QgsVectorLayer("Point?crs=epsg:4326", "t", "memory")])
+
+    def test_metadata_provider_style_hooks_call_the_store(self):
+        from unittest import mock
+
+        _load_plugin_package()
+        from sfplug.local_grid import crs_resolver
+        from sfplug.local_grid.sharing import service
+        from sfplug.providers.sf_metadata_provider import SFMetadataProvider
+
+        rows = [(7, "Std", "", "ANA", "t", True, GOOD_QML)]
+        store = style_store.StyleStore(FakeStyleExecutor(rows), LOCATION, *IDENTITY)
+        service.STORES["uri"] = store
+        service.AUTO_DEFAULT["conn"] = True
+        self.addCleanup(service.STORES.clear)
+        self.addCleanup(service.AUTO_DEFAULT.clear)
+        provider = SFMetadataProvider()
+
+        with mock.patch.object(crs_resolver, "is_enabled", return_value=True):
+            self.assertEqual(provider.loadStyle("uri", ""), GOOD_QML)
+            self.assertEqual(provider.loadStoredStyle("uri", "", ""), (GOOD_QML, "Std", ""))
+            self.assertEqual(provider.getStyleById("uri", "7", ""), GOOD_QML)
+            self.assertEqual(provider.styleExists("uri", "7"), (True, ""))
+            self.assertEqual(provider.styleExists("uri", "99"), (False, ""))
+            service.AUTO_DEFAULT["conn"] = False  # opt-out silences implicit loads
+            self.assertEqual(provider.loadStyle("uri", ""), "")
+        with mock.patch.object(crs_resolver, "is_enabled", return_value=False):
+            self.assertEqual(provider.getStyleById("uri", "7", ""), "")
 
 
 if __name__ == "__main__":

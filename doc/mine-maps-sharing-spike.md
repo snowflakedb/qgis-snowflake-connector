@@ -19,6 +19,7 @@ provider metadata and throwaway Python classes (nothing persisted).
 | `QgsDataProvider.styleStorageCapabilities` | Yes (3.34+) | Advertise `SaveToDatabase` only. |
 | Python `QgsProjectStorage` | Yes | `QgsProject.write("scheme://...")` and `read(...)` call `writeProject` / `readProject` with a device holding a `.qgz` (zip) payload. |
 | `QgsGui.projectStorageGuiRegistry().registerProjectStorage` | Yes | Adds the entry to **Project > Open From** and **Save To** at runtime (the menus are rebuilt on show), and unregistering removes it. |
+| Project load vs interactive add | Yes | While a project is read, `loadingLayer` fires before `layersAdded` and `readProject` after; an interactive add emits only `layersAdded` (probed on a separate `QgsProject`, QGIS 3.44). The default-style autoload uses this instead of `fileName()`. |
 | Threading | Main thread | All probes ran on the GUI thread. |
 
 QGIS 3.34 and 4.x were not available for the probe. The APIs used exist in
