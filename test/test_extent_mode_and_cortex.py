@@ -18,6 +18,64 @@ def _read(filename: str) -> str:
         return f.read()
 
 
+def _ensure_qgis_stub(testcase: unittest.TestCase) -> None:
+    """Register minimal qgis stubs so helpers can import without QGIS installed.
+
+    No-op when a real ``qgis`` package is already importable. Restores
+    ``sys.modules`` via ``addCleanup`` so other tests are not perturbed.
+    """
+    import types
+
+    try:
+        import qgis  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    names = (
+        "qgis",
+        "qgis.core",
+        "qgis.PyQt",
+        "qgis.PyQt.QtCore",
+        "qgis.PyQt.QtWidgets",
+    )
+    saved = {n: sys.modules.get(n) for n in names}
+
+    def _restore():
+        for n, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = prev
+
+    testcase.addCleanup(_restore)
+
+    qgis = types.ModuleType("qgis")
+    core = types.ModuleType("qgis.core")
+    core.QgsApplication = type("QgsApplication", (), {})
+    core.QgsAuthMethodConfig = type("QgsAuthMethodConfig", (), {})
+    core.QgsMessageLog = type(
+        "QgsMessageLog", (), {"logMessage": staticmethod(lambda *a, **k: None)}
+    )
+    core.Qgis = type(
+        "Qgis", (), {"MessageLevel": type("MessageLevel", (), {"Warning": 1})}
+    )
+    qgis.core = core
+    pyqt = types.ModuleType("qgis.PyQt")
+    qtcore = types.ModuleType("qgis.PyQt.QtCore")
+    qtcore.QSettings = type("QSettings", (), {})
+    pyqt.QtCore = qtcore
+    qtwidgets = types.ModuleType("qgis.PyQt.QtWidgets")
+    qtwidgets.QMessageBox = type("QMessageBox", (), {})
+    pyqt.QtWidgets = qtwidgets
+    qgis.PyQt = pyqt
+    sys.modules["qgis"] = qgis
+    sys.modules["qgis.core"] = core
+    sys.modules["qgis.PyQt"] = pyqt
+    sys.modules["qgis.PyQt.QtCore"] = qtcore
+    sys.modules["qgis.PyQt.QtWidgets"] = qtwidgets
+
+
 class TestExtentModeUri(unittest.TestCase):
     """URI parsing and provider wiring for extent_mode (#106)."""
 
@@ -181,6 +239,9 @@ class TestAttributeOnlyLayers(unittest.TestCase):
 class TestLargeDatasetDialog(unittest.TestCase):
     """Four-button oversized spatial dialog (#135 / #137)."""
 
+    def setUp(self):
+        _ensure_qgis_stub(self)
+
     def test_choice_enum_has_extent_options(self):
         from helpers.messages import LargeDatasetChoice
 
@@ -261,6 +322,9 @@ class TestExecuteSqlPrefill(unittest.TestCase):
 class TestSubsetFilterPersistence(unittest.TestCase):
 
     """Layer definition query / filter persistence in the provider URI (#138)."""
+
+    def setUp(self):
+        _ensure_qgis_stub(self)
 
     def test_decode_uri_supports_filter(self):
         from helpers.utils import decodeUri, set_uri_filter, encode_uri_filter_value
