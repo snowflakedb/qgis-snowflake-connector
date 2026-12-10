@@ -39,7 +39,7 @@ prior chat.
 | P0 | GEOMETRY bbox SRID alignment | **Shipped** | `dialogs/sf_spatial_filter_dialog.py` |
 | P1 | Processing: Extract Snowflake table by location | **Shipped** | `processing/extract_by_location.py`, provider |
 | P1 | Predicate choice (dialog and algorithm) | **Shipped** | `helpers/spatial_predicate.py`, dialog, algorithm |
-| P2 | Large geometry: temp-table fallback | Open | `helpers/geometry_filter.py` (or new helper), `managers/sf_connection_manager.py`, dialog |
+| P2 | Large geometry: temp-table fallback | **Shipped** | `helpers/filter_temp_table.py`, dialog, extract-by-location |
 | P3 | UX polish | Open | dialog |
 
 Suggested remaining order: P2, then P3 as batchable polish.
@@ -87,47 +87,20 @@ enum. Argument order is `PRED(table_column, filter_geometry)`.
 
 ---
 
-## P2 — Large geometry: temp-table fallback
+## P2 — Large geometry: temp-table fallback (shipped)
 
-**Summary.** Inline WKT plus simplify still fails for province-scale dense
-boundaries (called out in #136). Fall back to uploading the filter geometry to a
-session `TEMPORARY` table and referencing it in a subquery.
+**Summary.** When inline WKT exceeds the cap (simplify declined or still too
+large), the dialog offers uploading the filter geometry to a session
+`TEMPORARY` table. Processing Extract-by-location auto-uploads on
+`GeometryFilterTooLargeError`.
 
-**Acceptance criteria**
-- When WKT exceeds the cap (user declines simplify, or simplify fails), the
-  dialog offers the temp-table path instead of just failing.
-- Filter geometry is written to a `TEMPORARY` table with a single
-  `GEOGRAPHY`/`GEOMETRY` column; the predicate becomes
-  `ST_INTERSECTS(src, (SELECT geom FROM <temp>))` or an equivalent join.
-- User consent and the connection's trust policy are checked before any write.
-- Best-effort `DROP TABLE` after success, cancel and error.
-- No leftover tables after success/cancel where possible.
-
-**Key files**
-- New helper near [`helpers/geometry_filter.py`](../helpers/geometry_filter.py)
-- [`managers/sf_connection_manager.py`](../managers/sf_connection_manager.py):
-  `execute_query` / `execute_query_with_params` (the same session must be used
-  for create, query and drop, since temp tables are session-scoped)
-- Dialog `_refresh_filter_geometry` / `_validate_and_accept`
-- Optionally wire the same fallback into
-  [`processing/extract_by_location.py`](../processing/extract_by_location.py)
-
-**Implementation notes**
-- Session scoping is the main risk: the download task must run on the same
-  Snowflake session/connection as the temp-table creation, or the table is
-  invisible. Verify how `SFConvertSQLQueryToLayerTask` opens connections before
-  choosing the design. If the session cannot be shared, use a short-lived
-  regular table in a scratch schema instead and say so in the consent text.
-- Pass the WKT as a bound parameter (`execute_query_with_params`) rather than
-  inlining it; the statement size limit is what we are avoiding.
-- Parsing very large WKT may still hit limits; consider chunked inserts of
-  per-feature geometries and a `ST_COLLECT` / `ST_UNION_AGG` subquery.
-
-**Test plan**
-- Unit tests with a mocked connection: statements issued in order
-  (create, insert, query, drop); drop runs on failure paths.
-- Manual: dense polygon that fails inline succeeds through the temp table; list
-  tables afterwards to confirm cleanup.
+**Implementation**
+- [`helpers/filter_temp_table.py`](../helpers/filter_temp_table.py): create /
+  subquery / drop helpers using bound-parameter INSERT.
+- Dialog consent in `_offer_temp_table_upload`; `get_parameters()` creates the
+  table; Browser task cleanup drops it on completed/terminated.
+- Extract-by-location uses the same helpers and drops in `processAlgorithm`
+  `finally`.
 
 ---
 

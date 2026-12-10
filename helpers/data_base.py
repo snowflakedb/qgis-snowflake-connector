@@ -698,6 +698,10 @@ def get_type_from_query_geo_column(
     )
 
 
+# Cap ST_ASGEOJSON type discovery so layer-open does not DISTINCT-scan huge tables.
+GEO_TYPE_DISCOVERY_SAMPLE_ROWS = 5_000
+
+
 def get_geo_types_from_geo_json_column(
     column: str,
     from_clause: str,
@@ -715,9 +719,16 @@ def get_geo_types_from_geo_json_column(
         list: A list of distinct geometry types.
     """
     connection_manager: SFConnectionManager = SFConnectionManager.get_instance()
+    qcol = quote_identifier(column)
+    # Sample first so DISTINCT ST_ASGEOJSON does not force a full-table parse.
+    # SAMPLE is applied to the non-null projection; small tables still return
+    # every row. Types are persisted on the layer URI as geometry_type= and
+    # single_geom_layer=1 when only one family is found.
     query_geo_type = (
-        f'SELECT DISTINCT ST_ASGEOJSON({quote_identifier(column)}):type::string '  # nosec B608 - identifier escaped via quote_identifier; from_clause is caller-quoted
-        f'FROM {from_clause} WHERE {quote_identifier(column)} IS NOT NULL'
+        f"SELECT DISTINCT ST_ASGEOJSON(c):type::string FROM ("  # nosec B608 - identifier escaped via quote_identifier; from_clause is caller-quoted
+        f"SELECT {qcol} AS c FROM {from_clause} "
+        f"WHERE {qcol} IS NOT NULL"
+        f") SAMPLE ({int(GEO_TYPE_DISCOVERY_SAMPLE_ROWS)} ROWS)"
     )
     cur = connection_manager.execute_query(
         connection_name=context_information["connection_name"],

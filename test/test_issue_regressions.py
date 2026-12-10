@@ -835,7 +835,7 @@ class TestPhase3PredicateInjection(unittest.TestCase):
             "WHERE clause must be validated before being appended",
         )
         # Combined WHERE is only built after the user clause is guarded.
-        join_idx = content.index('sql += " WHERE " + " AND ".join(conditions)')
+        join_idx = content.index('where_sql = " WHERE " + " AND ".join(conditions)')
         self.assertLess(guard_idx, join_idx)
 
     def test_spatial_filter_where_clause_is_guarded(self):
@@ -2077,7 +2077,8 @@ class TestSpatialFilterPushdownGuard(unittest.TestCase):
         )
         branch_body = content[idx:next_block]
         self.assertIn("_rect_is_valid_lonlat(filter_rect)", branch_body)
-        self.assertIn("H3_CELL_TO_BOUNDARY", branch_body)
+        self.assertIn("_h3_viewport_predicate", branch_body)
+        self.assertIn("H3_CELL_TO_BOUNDARY", content)
 
     def test_geometry_branch_unchanged(self):
         """GEOMETRY branch must not be guarded (ST_GEOMETRYFROMWKT accepts

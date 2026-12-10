@@ -76,6 +76,9 @@ jobs:
       - name: Run dependency / stub-plugin tests
         run: python test/test_dependency_stub.py -v
 
+      - name: Run pushdown optimization tests
+        run: python test/test_pushdown_optimizations.py -v
+
   qgis-docker:
     name: QGIS Docker (${{ matrix.image }})
     runs-on: ubuntu-latest

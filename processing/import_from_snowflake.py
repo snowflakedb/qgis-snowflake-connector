@@ -81,6 +81,7 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
     GEO_COLUMN = "GEO_COLUMN"
     WHERE_CLAUSE = "WHERE_CLAUSE"
     LIMIT = "LIMIT"
+    OUTPUT_TABLE = "OUTPUT_TABLE"
     OUTPUT = "OUTPUT"
 
     def name(self):
@@ -98,7 +99,9 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
     def shortHelpString(self):
         return self.tr(
             "Downloads features from a Snowflake table into a local vector layer. "
-            "Supports optional WHERE filtering and row limit."
+            "Supports optional WHERE filtering and row limit. "
+            "When Output table name is set, writes a CREATE TABLE AS SELECT "
+            "result in Snowflake instead of downloading rows."
         )
 
     def icon(self):
@@ -131,6 +134,15 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             self.LIMIT, self.tr("Row limit (0 = no limit)"),
             type=QgsProcessingParameterNumber.Type.Integer,
             defaultValue=50000, minValue=0,
+        ))
+        self.addParameter(QgsProcessingParameterString(
+            self.OUTPUT_TABLE,
+            self.tr(
+                "Output table name (optional; CREATE TABLE AS SELECT in "
+                "Snowflake instead of downloading)"
+            ),
+            optional=True,
+            defaultValue="",
         ))
         self.addParameter(QgsProcessingParameterFeatureSink(
             self.OUTPUT, self.tr("Output layer"),
@@ -241,24 +253,20 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             fields.append(create_qgs_field(col_name, qt_type))
             col_names.append(col_name)
 
-        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
-        (sink, dest_id) = self.parameterAsSink(
-            parameters, self.OUTPUT, context,
-            fields, wkb_type, crs,
-        )
-        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
-            # QGIS leaves GeometryCollection memory layers without a layer CRS
-            # (only the provider has it), so set it explicitly.
-            out_layer = context.getMapLayer(dest_id)
-            if out_layer is not None:
-                out_layer.setCrs(crs)
-
         select_cols = ", ".join(quote_identifier(c) for c in col_names)
-        geo_select = f"ST_ASWKB({quote_identifier(geo_col)}) AS _wkb"
+        # CTAS keeps native geo column; download path projects ST_ASWKB.
+        geo_select_download = f"ST_ASWKB({quote_identifier(geo_col)}) AS _wkb"
+        geo_select_ctas = quote_identifier(geo_col)
         if select_cols:
-            sql = f"SELECT {select_cols}, {geo_select} FROM {fq_table}"  # nosec B608 - select_cols and fq_table built from quote_identifier; geo_select uses quote_identifier
+            sql_download = (
+                f"SELECT {select_cols}, {geo_select_download} FROM {fq_table}"  # nosec B608
+            )
+            sql_ctas = (
+                f"SELECT {select_cols}, {geo_select_ctas} FROM {fq_table}"  # nosec B608
+            )
         else:
-            sql = f"SELECT {geo_select} FROM {fq_table}"  # nosec B608 - fq_table and geo_select built from quote_identifier
+            sql_download = f"SELECT {geo_select_download} FROM {fq_table}"  # nosec B608
+            sql_ctas = f"SELECT {geo_select_ctas} FROM {fq_table}"  # nosec B608
 
         conditions = []
         if extra_where:
@@ -272,74 +280,143 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
                 )
             conditions.append(f"({where})")
         if conditions:
-            sql += " WHERE " + " AND ".join(conditions)
+            where_sql = " WHERE " + " AND ".join(conditions)
+            sql_download += where_sql
+            sql_ctas += where_sql
         if limit > 0:
-            sql += f" LIMIT {limit}"
+            limit_sql = f" LIMIT {limit}"
+            sql_download += limit_sql
+            sql_ctas += limit_sql
 
-        feedback.pushInfo(f"Executing: {sql}")
+        output_table = (
+            self.parameterAsString(parameters, self.OUTPUT_TABLE, context) or ""
+        ).strip()
+        if output_table:
+            if "." in output_table:
+                schema_part, table_part = output_table.split(".", 1)
+                dest = (
+                    f"{quote_identifier(schema_part.strip())}."
+                    f"{quote_identifier(table_part.strip())}"
+                )
+            else:
+                dest = f"{quote_identifier(schema)}.{quote_identifier(output_table)}"
+            ctas = f"CREATE OR REPLACE TABLE {dest} AS {sql_ctas}"  # nosec B608 - dest quoted; sql_ctas built from quoted identifiers
+            feedback.pushInfo(f"Executing CTAS: {ctas}")
+            ctas_cur = mgr.execute_query(
+                connection_name, ctas, {"schema_name": schema},
+                op_tag=build_op_tag(
+                    "proc_import_ctas", connection_name=connection_name
+                ),
+            )
+            if ctas_cur:
+                ctas_cur.close()
+            feedback.pushInfo(f"Created Snowflake table {dest}")
+            return {}
+
+        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
+        (sink, dest_id) = self.parameterAsSink(
+            parameters, self.OUTPUT, context,
+            fields, wkb_type, crs,
+        )
+        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+            # QGIS leaves GeometryCollection memory layers without a layer CRS
+            # (only the provider has it), so set it explicitly.
+            out_layer = context.getMapLayer(dest_id)
+            if out_layer is not None:
+                out_layer.setCrs(crs)
+
+        from ..helpers.limits import IMPORT_FETCHMANY_SIZE
+
+        feedback.pushInfo(f"Executing: {sql_download}")
         row_cursor = mgr.execute_query(
-            connection_name, sql, {"schema_name": schema},
+            connection_name, sql_download, {"schema_name": schema},
             op_tag=build_op_tag("proc_import", connection_name=connection_name),
         )
-        rows = row_cursor.fetchall() if row_cursor else []
-        if row_cursor:
-            row_cursor.close()
-
-        total = len(rows)
         written = 0
         skipped = 0
-        for i, row in enumerate(rows):
-            if feedback.isCanceled():
-                break
+        total = 0
+        try:
+            while row_cursor is not None:
+                if feedback.isCanceled():
+                    break
+                batch = row_cursor.fetchmany(IMPORT_FETCHMANY_SIZE)
+                if not batch:
+                    break
+                for row in batch:
+                    total += 1
+                    if feedback.isCanceled():
+                        break
 
-            feat = QgsFeature(fields)
-            for j, val in enumerate(row[:-1]):
-                # Snowflake NUMBER columns come back as Decimal, and TIMESTAMP/
-                # DATE/TIME columns come back as Python datetime objects. The
-                # memory/OGR providers cannot store either raw Python type into
-                # their target field (the whole feature is silently rejected),
-                # so coerce them to the matching Qt type first.
-                if isinstance(val, Decimal):
-                    val = float(val)
-                elif isinstance(val, datetime.datetime):
-                    val = QDateTime(
-                        QDate(val.year, val.month, val.day),
-                        QTime(val.hour, val.minute, val.second,
-                              val.microsecond // 1000),
-                    )
-                elif isinstance(val, datetime.date):
-                    val = QDate(val.year, val.month, val.day)
-                elif isinstance(val, datetime.time):
-                    val = QTime(val.hour, val.minute, val.second,
-                                val.microsecond // 1000)
-                feat.setAttribute(j, val)
+                    feat = QgsFeature(fields)
+                    for j, val in enumerate(row[:-1]):
+                        # Snowflake NUMBER columns come back as Decimal, and TIMESTAMP/
+                        # DATE/TIME columns come back as Python datetime objects. The
+                        # memory/OGR providers cannot store either raw Python type into
+                        # their target field (the whole feature is silently rejected),
+                        # so coerce them to the matching Qt type first.
+                        if isinstance(val, Decimal):
+                            val = float(val)
+                        elif isinstance(val, datetime.datetime):
+                            val = QDateTime(
+                                QDate(val.year, val.month, val.day),
+                                QTime(
+                                    val.hour,
+                                    val.minute,
+                                    val.second,
+                                    val.microsecond // 1000,
+                                ),
+                            )
+                        elif isinstance(val, datetime.date):
+                            val = QDate(val.year, val.month, val.day)
+                        elif isinstance(val, datetime.time):
+                            val = QTime(
+                                val.hour,
+                                val.minute,
+                                val.second,
+                                val.microsecond // 1000,
+                            )
+                        feat.setAttribute(j, val)
 
-            wkb = row[-1]
-            if wkb is not None:
-                geom = QgsGeometry()
-                geom.fromWkb(bytes(wkb) if not isinstance(wkb, bytes) else wkb)
-                if wkb_type == QgsWkbTypes.Type.GeometryCollection:
-                    geom = _wrap_in_collection(geom)
-                feat.setGeometry(geom)
+                    wkb = row[-1]
+                    if wkb is not None:
+                        geom = QgsGeometry()
+                        geom.fromWkb(
+                            bytes(wkb) if not isinstance(wkb, bytes) else wkb
+                        )
+                        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+                            geom = _wrap_in_collection(geom)
+                        feat.setGeometry(geom)
 
-            if sink.addFeature(feat):
-                written += 1
-            else:
-                skipped += 1
-                if skipped <= 5:
-                    feedback.reportError(
-                        f"Could not write feature at row {i + 1} to the output layer"
-                    )
-            feedback.setProgress(int((i + 1) / total * 100) if total else 100)
+                    if sink.addFeature(feat):
+                        written += 1
+                    else:
+                        skipped += 1
+                        if skipped <= 5:
+                            feedback.reportError(
+                                f"Could not write feature at row {total} "
+                                f"to the output layer"
+                            )
+                    if total % IMPORT_FETCHMANY_SIZE == 0:
+                        feedback.setProgress(min(99, total // 100))
+        finally:
+            if row_cursor is not None:
+                try:
+                    row_cursor.close()
+                except Exception:  # nosec B110 - best-effort cursor close
+                    pass
 
+        feedback.setProgress(100)
         if skipped > 5:
             feedback.reportError(f"{skipped} features in total could not be written")
         if written == 0 and total > 0:
             raise QgsProcessingException(
-                f"None of the {total} fetched features could be written to the output layer"
+                f"None of the {total} fetched features could be written "
+                f"to the output layer"
             )
         if skipped:
-            feedback.pushInfo(f"Imported {written} of {total} features from {fq_table}")
+            feedback.pushInfo(
+                f"Imported {written} of {total} features from {fq_table}"
+            )
         else:
             feedback.pushInfo(f"Imported {total} features from {fq_table}")
         return {self.OUTPUT: dest_id}

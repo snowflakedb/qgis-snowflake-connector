@@ -47,6 +47,50 @@ def _left_expression(quoted_geom: str, geo_column_type: str) -> str:
     return quoted_geom
 
 
+def _normalize_predicate(
+    predicate: str,
+    distance: Optional[float],
+) -> tuple:
+    """Return ``(pred_name, distance_or_none)`` or raise ``ValueError``."""
+    pred = (predicate or "ST_INTERSECTS").upper()
+    if pred not in PREDICATES:
+        raise ValueError(
+            f"Unknown spatial predicate {predicate!r}. "
+            f"Choose one of: {', '.join(PREDICATES)}."
+        )
+    if pred != "ST_DWITHIN":
+        return pred, None
+    if distance is None:
+        raise ValueError("ST_DWITHIN requires a Distance value.")
+    try:
+        dist = float(distance)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("ST_DWITHIN distance must be a number.") from exc
+    if dist <= 0:
+        raise ValueError("ST_DWITHIN requires a Distance greater than zero.")
+    return pred, dist
+
+
+def build_spatial_predicate_from_expr(
+    quoted_geom: str,
+    filter_expr: str,
+    geo_column_type: str,
+    predicate: str = "ST_INTERSECTS",
+    distance: Optional[float] = None,
+) -> str:
+    """Return a SQL spatial predicate with a pre-built filter geometry expression.
+
+    ``filter_expr`` is used as-is (for example a temp-table subquery
+    ``(SELECT geom FROM ...)``). It must already be a GEOGRAPHY/GEOMETRY
+    expression matching the table column family.
+    """
+    pred, dist = _normalize_predicate(predicate, distance)
+    left = _left_expression(quoted_geom, geo_column_type)
+    if pred == "ST_DWITHIN":
+        return f"ST_DWITHIN({left}, {filter_expr}, {dist})"
+    return f"{pred}({left}, {filter_expr})"
+
+
 def build_spatial_predicate(
     quoted_geom: str,
     literal: str,
@@ -79,31 +123,11 @@ def build_spatial_predicate(
     ValueError
         Unknown predicate, or ``ST_DWITHIN`` without a positive distance.
     """
-    pred = (predicate or "ST_INTERSECTS").upper()
-    if pred not in PREDICATES:
-        raise ValueError(
-            f"Unknown spatial predicate {predicate!r}. "
-            f"Choose one of: {', '.join(PREDICATES)}."
-        )
-
-    left = _left_expression(quoted_geom, geo_column_type)
     right = _filter_expression(literal, geo_column_type, srid)
-
-    if pred == "ST_DWITHIN":
-        if distance is None:
-            raise ValueError(
-                "ST_DWITHIN requires a Distance value."
-            )
-        try:
-            dist = float(distance)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "ST_DWITHIN distance must be a number."
-            ) from exc
-        if dist <= 0:
-            raise ValueError(
-                "ST_DWITHIN requires a Distance greater than zero."
-            )
-        return f"ST_DWITHIN({left}, {right}, {dist})"
-
-    return f"{pred}({left}, {right})"
+    return build_spatial_predicate_from_expr(
+        quoted_geom,
+        right,
+        geo_column_type,
+        predicate=predicate,
+        distance=distance,
+    )

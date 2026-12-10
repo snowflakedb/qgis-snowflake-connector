@@ -1232,6 +1232,8 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
         flags=QgsDataProvider.ReadFlags(),
     ):
         super().__init__(uri, providerOptions, flags)
+        self._h3_trusted = False
+        self._h3_resolution = None
         qgeom = quote_identifier(self._column_geom)
         query = f'SELECT H3_IS_VALID_CELL({qgeom}) FROM {self._from_clause} WHERE {qgeom} IS NOT NULL LIMIT 1'  # nosec B608 - identifier escaped via quote_identifier; from_clause pre-quoted
 
@@ -1257,6 +1259,50 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
             except Exception:  # nosec B110 - best-effort cursor close after H3 probe
                 pass
 
+        # Once the column validates, trust subsequent fetches to skip the
+        # per-row H3_IS_VALID_CELL gate and cache resolution for coverage filters.
+        if self._is_valid:
+            self._h3_trusted = True
+            res_query = (
+                f"SELECT H3_GET_RESOLUTION({qgeom}) FROM {self._from_clause} "  # nosec B608 - identifier escaped; from_clause pre-quoted
+                f"WHERE {qgeom} IS NOT NULL LIMIT 1"
+            )
+            res_cur = None
+            try:
+                res_cur = self.connection_manager.execute_query(
+                    connection_name=self._connection_name,
+                    query=res_query,
+                    context_information=self._context_information,
+                    op_tag=build_op_tag(
+                        "h3_resolution",
+                        connection_name=self._connection_name,
+                        schema=self._schema_name,
+                        table=self._table_name,
+                    ),
+                )
+                res_row = res_cur.fetchone() if res_cur is not None else None
+                if res_row and res_row[0] is not None:
+                    self._h3_resolution = int(res_row[0])
+            except Exception as e:
+                QgsMessageLog.logMessage(
+                    f"Could not resolve H3 resolution for coverage filters: {e}",
+                    "Snowflake Plugin",
+                    Qgis.MessageLevel.Info,
+                )
+            finally:
+                if res_cur is not None:
+                    try:
+                        res_cur.close()
+                    except Exception:  # nosec B110 - best-effort cursor close
+                        pass
+
+    def _h3_where_clause(self) -> str:
+        """Non-null (trusted) or H3_IS_VALID_CELL predicate for H3 columns."""
+        qgeom = quote_identifier(self._column_geom)
+        if getattr(self, "_h3_trusted", False):
+            return f"{qgeom} IS NOT NULL"
+        return f"H3_IS_VALID_CELL({qgeom})"
+
     def featureCount(self) -> int:
         """returns the number of entities in the table"""
         if self._feature_count is None:
@@ -1272,7 +1318,7 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
                     return self._feature_count
 
                 query = f"SELECT COUNT(*) FROM {self._from_clause}"  # nosec B608 - from_clause pre-quoted
-                query += f' WHERE H3_IS_VALID_CELL({quote_identifier(self._column_geom)})'  # nosec B608 - identifier escaped via quote_identifier
+                query += f" WHERE {self._h3_where_clause()}"  # nosec B608 - identifier escaped in _h3_where_clause
                 compiled_subset = self.compiledSubsetString()
                 if compiled_subset:
                     query += f" AND {compiled_subset}"  # nosec B608 - compiledSubsetString is compiler-validated & quoted in setSubsetString
@@ -1295,19 +1341,20 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
         return self._feature_count
 
     def extent(self) -> QgsRectangle:
-        """Calculates the extent of the bend and returns a QgsRectangle"""
+        """Calculates the extent from H3 cell centroids (cheaper than boundaries)."""
         if self._extent is None:
             if not self._is_valid or not self._column_geom:
                 self._extent = QgsRectangle()
             else:
                 qgeom = quote_identifier(self._column_geom)
+                # H3_CELL_TO_POINT avoids building full boundary polygons four times.
                 query = (
-                    f'SELECT MIN(ST_XMIN(H3_CELL_TO_BOUNDARY({qgeom}))), '  # nosec B608 - identifier escaped via quote_identifier; from_clause pre-quoted
-                    f'MIN(ST_YMIN(H3_CELL_TO_BOUNDARY({qgeom}))), '
-                    f'MAX(ST_XMAX(H3_CELL_TO_BOUNDARY({qgeom}))), '
-                    f'MAX(ST_YMAX(H3_CELL_TO_BOUNDARY({qgeom}))) '
+                    f"SELECT MIN(ST_X(H3_CELL_TO_POINT({qgeom}))), "  # nosec B608 - identifier escaped; from_clause pre-quoted
+                    f"MIN(ST_Y(H3_CELL_TO_POINT({qgeom}))), "
+                    f"MAX(ST_X(H3_CELL_TO_POINT({qgeom}))), "
+                    f"MAX(ST_Y(H3_CELL_TO_POINT({qgeom}))) "
                     f"FROM {self._from_clause} "
-                    f'WHERE H3_IS_VALID_CELL({qgeom})'
+                    f"WHERE {self._h3_where_clause()}"
                 )
 
                 cur = self.connection_manager.execute_query(

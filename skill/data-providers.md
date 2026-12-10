@@ -10,9 +10,9 @@ SFVectorDataProvider          (base, handles fields, URI parsing, capabilities)
   |     - extent via ST_XMIN/ST_YMIN/ST_XMAX/ST_YMAX envelope
   |
   +-- SFH3VectorDataProvider  (NUMBER / TEXT H3 columns)
-        - validates H3 via H3_IS_VALID_CELL
+        - validates H3 via H3_IS_VALID_CELL (once at load)
         - wkbType always Polygon
-        - extent via H3_CELL_TO_BOUNDARY lat/lon bounds
+        - extent via H3_CELL_TO_POINT centroids
 ```
 
 Factory: `SFVectorDataProvider.createProvider(uri, options, flags)` reads `_geo_column_type` from the parsed URI and returns the correct subclass. Empty / unknown `geo_column_type` keeps the base provider for attribute-only tables (#105).
@@ -68,23 +68,24 @@ FROM {table} WHERE ST_ASGEOJSON({geom}):type::string IN (...)
 
 For H3 (NUMBER/TEXT):
 ```sql
-SELECT {field_cols}, {geom}, {geom}, ROW_NUMBER()...
-FROM {table} WHERE H3_IS_VALID_CELL({geom})
+SELECT {field_cols}, ST_ASWKB(H3_CELL_TO_BOUNDARY({geom})), {geom}|H3_INT_TO_STRING(...), ...
+FROM {table} WHERE {geom} IS NOT NULL   -- after load-time H3_IS_VALID_CELL probe
 ```
 
 `index_geom_column = len(field_columns)` points to the first geometry column in the result.
+
+Map-extent H3 filters prefer ``H3_COVERAGE`` / ``H3_COVERAGE_STRINGS`` +
+``ARRAY_CONTAINS`` when the viewport is small enough for the cached resolution;
+otherwise they fall back to ``ST_INTERSECTS(H3_CELL_TO_BOUNDARY(...), ...)``.
+Extent uses ``H3_CELL_TO_POINT`` centroids (not four boundary aggregates).
 
 ### Geometry Conversion
 
 For GEOGRAPHY/GEOMETRY: `geometry.fromWkb(result[index_geom_column])`
 
-For H3:
-```python
-cell = result[index_geom_column]
-converted_cell = __try_to_convert_hex_to_int(cell)  # handles hex TEXT -> int
-coords = h3.cell_to_boundary(converted_cell)
-geometry = QgsGeometry.fromPolygonXY([[QgsPointXY(lon, lat) for lat, lon in coords]])
-```
+For H3: Snowflake returns boundary WKB via ``ST_ASWKB(H3_CELL_TO_BOUNDARY(col))``.
+The provider uses the same ``geometry.fromWkb(...)`` path — there is **no**
+Python ``h3`` package and no local ``h3.cell_to_boundary``.
 
 ### Attribute Setting
 

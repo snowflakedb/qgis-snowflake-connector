@@ -42,9 +42,11 @@ class GeometryFilterError(Exception):
 class GeometryFilterTooLargeError(GeometryFilterError):
     """Raised when the assembled WKT exceeds ``max_wkt_chars``."""
 
-    def __init__(self, message: str, wkt_chars: int):
+    def __init__(self, message: str, wkt_chars: int, wkt: str = ""):
         super().__init__(message)
         self.wkt_chars = wkt_chars
+        # Full WKT so callers can offer a temp-table upload without rebuilding.
+        self.wkt = wkt or ""
 
 
 @dataclass(frozen=True)
@@ -328,14 +330,25 @@ def collect_filter_geometry(
             raise GeometryFilterTooLargeError(
                 f"Filter geometry WKT is too large ({len(wkt):,} characters; "
                 f"limit is {max_wkt_chars:,}). "
-                f"You can simplify the geometry (boundaries become approximate) "
+                f"You can simplify the geometry (boundaries become approximate), "
+                f"upload it to a temporary Snowflake table, "
                 f"or select fewer / simpler features.",
                 wkt_chars=len(wkt),
+                wkt=wkt,
             )
         combined, tolerance_used, wkt = simplify_to_fit(
             combined, max_wkt_chars=max_wkt_chars
         )
         simplified = tolerance_used is not None
+        if len(wkt) > max_wkt_chars:
+            raise GeometryFilterTooLargeError(
+                f"Filter geometry is still too large after simplify "
+                f"({len(wkt):,} characters; limit is {max_wkt_chars:,}). "
+                f"Upload it to a temporary Snowflake table, or select "
+                f"fewer / simpler features.",
+                wkt_chars=len(wkt),
+                wkt=wkt,
+            )
 
     type_name = ""
     try:

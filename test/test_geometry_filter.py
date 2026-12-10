@@ -490,7 +490,7 @@ class TestSpatialFilterDialogSource(unittest.TestCase):
 
     def test_build_sql_supports_preview_flag(self):
         source = self._read()
-        self.assertIn("def build_sql(self, preview: bool = False)", source)
+        self.assertIn("def build_sql(self, preview: bool = False", source)
         self.assertIn("preview=preview", source)
         self.assertIn("build_sql(preview=False)", source)
 

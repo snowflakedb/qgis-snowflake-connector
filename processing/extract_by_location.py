@@ -29,6 +29,32 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
     PREDICATE = "PREDICATE"
     DISTANCE = "DISTANCE"
 
+    def __init__(self):
+        super().__init__()
+        self._filter_temp_table = None
+        self._filter_temp_connection = None
+        self._filter_temp_schema = None
+
+    def processAlgorithm(self, parameters, context, feedback):
+        self._filter_temp_table = None
+        self._filter_temp_connection = None
+        self._filter_temp_schema = None
+        try:
+            return super().processAlgorithm(parameters, context, feedback)
+        finally:
+            if self._filter_temp_table and self._filter_temp_connection:
+                from ..helpers.filter_temp_table import drop_filter_temp_table
+
+                drop_filter_temp_table(
+                    self._filter_temp_connection,
+                    self._filter_temp_table,
+                    context_information={
+                        "connection_name": self._filter_temp_connection,
+                        "schema_name": self._filter_temp_schema or "",
+                    },
+                )
+                self._filter_temp_table = None
+
     def name(self):
         return "extractbylocation"
 
@@ -101,6 +127,15 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
             type=QgsProcessingParameterNumber.Type.Integer,
             defaultValue=50000, minValue=0,
         ))
+        self.addParameter(QgsProcessingParameterString(
+            self.OUTPUT_TABLE,
+            self.tr(
+                "Output table name (optional; CREATE TABLE AS SELECT in "
+                "Snowflake instead of downloading)"
+            ),
+            optional=True,
+            defaultValue="",
+        ))
         self.addParameter(QgsProcessingParameterFeatureSink(
             self.OUTPUT, self.tr("Output layer"),
         ))
@@ -170,6 +205,9 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
             target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
             require_lonlat = True
 
+        use_temp = False
+        wkt = ""
+        info = None
         try:
             wkt, info = collect_filter_geometry(
                 layer,
@@ -179,22 +217,61 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
                 allow_simplify=False,
             )
         except GeometryFilterTooLargeError as exc:
-            raise QgsProcessingException(
-                f"{exc} Simplify the filter layer or select fewer features "
-                f"(temp-table upload is not available in Processing yet)."
-            ) from exc
+            if not exc.wkt:
+                raise QgsProcessingException(
+                    f"{exc} Simplify the filter layer or select fewer features."
+                ) from exc
+            feedback.pushWarning(
+                f"{exc} Uploading filter geometry to a temporary Snowflake table."
+            )
+            wkt = exc.wkt
+            use_temp = True
         except GeometryFilterError as exc:
             raise QgsProcessingException(str(exc)) from exc
 
-        feedback.pushInfo(
-            f"Filter geometry: {info.feature_count} feature(s), "
-            f"{info.wkb_type_name or 'geometry'}, {info.wkt_chars:,} WKT characters"
-        )
+        if info is not None:
+            feedback.pushInfo(
+                f"Filter geometry: {info.feature_count} feature(s), "
+                f"{info.wkb_type_name or 'geometry'}, {info.wkt_chars:,} WKT characters"
+            )
 
         geo_col = self.parameterAsString(parameters, self.GEO_COLUMN, context)
         quoted_geom = quote_identifier(geo_col)
-        literal = format_wkt_sql_literal(wkt, preview=False)
+        connection_name = self.parameterAsString(parameters, self.CONNECTION, context)
+        schema = self.parameterAsString(parameters, self.SCHEMA, context)
+
         try:
+            if use_temp:
+                from ..helpers.filter_temp_table import (
+                    create_filter_temp_table,
+                    drop_filter_temp_table,
+                    filter_temp_subquery,
+                )
+                from ..helpers.spatial_predicate import build_spatial_predicate_from_expr
+
+                temp_table = create_filter_temp_table(
+                    connection_name=connection_name,
+                    wkt=wkt,
+                    geo_column_type=geo_column_type,
+                    srid=srid,
+                    context_information={
+                        "connection_name": connection_name,
+                        "schema_name": schema,
+                    },
+                )
+                # Stash for processAlgorithm cleanup via instance attribute.
+                self._filter_temp_table = temp_table
+                self._filter_temp_connection = connection_name
+                self._filter_temp_schema = schema
+                return build_spatial_predicate_from_expr(
+                    quoted_geom,
+                    filter_temp_subquery(temp_table),
+                    geo_column_type,
+                    predicate=predicate,
+                    distance=distance,
+                )
+
+            literal = format_wkt_sql_literal(wkt, preview=False)
             return build_spatial_predicate(
                 quoted_geom,
                 literal,

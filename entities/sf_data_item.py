@@ -851,6 +851,22 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                 context_information=context_information,
                 zoom_on_success=True,
             )
+            temp_table = params.get("temp_table")
+            if temp_table:
+                def _cleanup_temp_table(*_args, _table=temp_table, _conn=self.connection_name, _schema=schema_data_item.clean_name):
+                    from ..helpers.filter_temp_table import drop_filter_temp_table
+
+                    drop_filter_temp_table(
+                        _conn,
+                        _table,
+                        context_information={
+                            "connection_name": _conn,
+                            "schema_name": _schema,
+                        },
+                    )
+
+                task.taskCompleted.connect(_cleanup_temp_table)
+                task.taskTerminated.connect(_cleanup_temp_table)
             task.on_handle_error.connect(self._on_spatial_filter_message)
             QgsApplication.taskManager().addTask(task)
         except Exception as e:

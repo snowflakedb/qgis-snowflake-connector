@@ -47,6 +47,7 @@ class TestRepositoryPrecheck(unittest.TestCase):
         self.assertIn("test/test_plugin_improvements.py", content)
         self.assertIn("test/test_precheck_repo.py", content)
         self.assertIn("test/test_dependency_stub.py", content)
+        self.assertIn("test/test_pushdown_optimizations.py", content)
         self.assertIn("Compile check", content)
         self.assertIn("windows-latest", content)
         self.assertIn("macos-latest", content)

@@ -73,6 +73,10 @@ class SFSpatialFilterDialog(QDialog):
         self._filter_wkt = None
         self._filter_info = None
         self._updating_geometry = False
+        # When True, accept uploads WKT to a session TEMPORARY table instead of
+        # inlining it (issue #136 P2).
+        self._use_temp_table = False
+        self._temp_table_name = None
 
         self.setWindowTitle("Download with Spatial Filter")
         self.setMinimumWidth(560)
@@ -294,6 +298,8 @@ class SFSpatialFilterDialog(QDialog):
         else:
             self._filter_wkt = None
             self._filter_info = None
+            self._use_temp_table = False
+            self._temp_table_name = None
             self.geometry_status.setText("")
             self._update_preview()
         self._update_selection_label()
@@ -356,6 +362,8 @@ class SFSpatialFilterDialog(QDialog):
             )
             self._filter_wkt = wkt
             self._filter_info = info
+            self._use_temp_table = False
+            self._temp_table_name = None
             status = (
                 f"Ready: {info.feature_count} feature(s), "
                 f"{info.wkb_type_name or 'geometry'}, "
@@ -369,11 +377,10 @@ class SFSpatialFilterDialog(QDialog):
         except GeometryFilterTooLargeError as exc:
             self.geometry_status.setText(str(exc))
             # Ask once for simplify consent when the user has not already
-            # opted in for this refresh.
+            # opted in for this refresh; otherwise offer a temp-table upload.
+            QApplication.restoreOverrideCursor()
+            cursor_overridden = False
             if not allow_simplify:
-                # Drop the wait cursor while the modal prompt is open.
-                QApplication.restoreOverrideCursor()
-                cursor_overridden = False
                 reply = QMessageBox.question(
                     self,
                     "Simplify filter geometry?",
@@ -386,6 +393,10 @@ class SFSpatialFilterDialog(QDialog):
                 )
                 if reply == QMessageBox.StandardButton.Yes:
                     retry_with_simplify = True
+                elif exc.wkt:
+                    self._offer_temp_table_upload(exc)
+            elif exc.wkt:
+                self._offer_temp_table_upload(exc)
         except GeometryFilterError as exc:
             self.geometry_status.setText(str(exc))
         except Exception as exc:
@@ -398,6 +409,28 @@ class SFSpatialFilterDialog(QDialog):
 
         if retry_with_simplify:
             self._refresh_filter_geometry(allow_simplify=True)
+
+    def _offer_temp_table_upload(self, exc) -> None:
+        """Offer uploading an oversized WKT to a Snowflake TEMPORARY table."""
+        reply = QMessageBox.question(
+            self,
+            "Upload filter geometry to Snowflake?",
+            f"{exc}\n\n"
+            "Upload the full filter geometry to a temporary table in your "
+            "Snowflake session instead? The table is dropped after the "
+            "download finishes.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._use_temp_table = False
+            return
+        self._filter_wkt = exc.wkt
+        self._use_temp_table = True
+        self._filter_info = None
+        self.geometry_status.setText(
+            f"Ready: upload {exc.wkt_chars:,} WKT characters via temporary table"
+        )
 
     def _extent_crs_authid(self) -> str:
         crs = self._target_crs()
@@ -563,15 +596,31 @@ class SFSpatialFilterDialog(QDialog):
         self.sql_preview.setPlainText(self.build_sql(preview=True))
 
     def _spatial_predicate(
-        self, quoted_geom: str, wkt: str, preview: bool = False
+        self,
+        quoted_geom: str,
+        wkt: str,
+        preview: bool = False,
+        temp_table: str = None,
     ) -> str:
+        from ..helpers.filter_temp_table import filter_temp_subquery
         from ..helpers.geometry_filter import format_wkt_sql_literal
-        from ..helpers.spatial_predicate import build_spatial_predicate
+        from ..helpers.spatial_predicate import (
+            build_spatial_predicate,
+            build_spatial_predicate_from_expr,
+        )
 
-        literal = format_wkt_sql_literal(wkt, preview=preview)
         distance = None
         if self._selected_predicate() == "ST_DWITHIN":
             distance = self.distance_spin.value()
+        if temp_table:
+            return build_spatial_predicate_from_expr(
+                quoted_geom,
+                filter_temp_subquery(temp_table),
+                self.geo_column_type,
+                predicate=self._selected_predicate(),
+                distance=distance,
+            )
+        literal = format_wkt_sql_literal(wkt, preview=preview)
         return build_spatial_predicate(
             quoted_geom,
             literal,
@@ -581,7 +630,7 @@ class SFSpatialFilterDialog(QDialog):
             distance=distance,
         )
 
-    def build_sql(self, preview: bool = False):
+    def build_sql(self, preview: bool = False, temp_table: str = None):
         from ..helpers.sql import quote_identifier, predicate_has_statement_breakers
 
         qs = quote_identifier(self.schema)
@@ -594,11 +643,22 @@ class SFSpatialFilterDialog(QDialog):
         try:
             if self._uses_geometry_source():
                 if self._filter_wkt:
-                    conditions.append(
-                        self._spatial_predicate(
-                            qg, self._filter_wkt, preview=preview
+                    if self._use_temp_table and preview and not temp_table:
+                        conditions.append(
+                            f"/* spatial filter via temporary table "
+                            f"({len(self._filter_wkt):,} WKT chars) */ TRUE"
                         )
-                    )
+                    else:
+                        conditions.append(
+                            self._spatial_predicate(
+                                qg,
+                                self._filter_wkt,
+                                preview=preview,
+                                temp_table=temp_table
+                                if self._use_temp_table
+                                else None,
+                            )
+                        )
             else:
                 xmin, ymin, xmax, ymax = self._extent_coords()
                 if all([xmin, ymin, xmax, ymax]):
@@ -706,21 +766,39 @@ class SFSpatialFilterDialog(QDialog):
             return
 
         try:
-            # Build once so ValueError from the predicate helper surfaces here.
-            self.build_sql(preview=False)
+            # Temp-table uploads build the final SQL in get_parameters() after
+            # CREATE TEMPORARY TABLE; avoid inlining the oversized WKT here.
+            if not self._use_temp_table:
+                self.build_sql(preview=False)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid spatial predicate", str(exc))
             return
         self.accept()
 
     def get_parameters(self):
+        temp_table = None
+        if self._use_temp_table and self._filter_wkt:
+            from ..helpers.filter_temp_table import create_filter_temp_table
+
+            temp_table = create_filter_temp_table(
+                connection_name=self.connection_name,
+                wkt=self._filter_wkt,
+                geo_column_type=self.geo_column_type,
+                srid=self.srid,
+                context_information={
+                    "connection_name": self.connection_name,
+                    "schema_name": self.schema,
+                },
+            )
+            self._temp_table_name = temp_table
         return {
             "connection": self.connection_name,
             "schema": self.schema,
             "table": self.table,
             "geo_column": self.geo_column,
-            "sql": self.build_sql(preview=False),
+            "sql": self.build_sql(preview=False, temp_table=temp_table),
             "limit": self.limit_spin.value(),
+            "temp_table": temp_table,
         }
 
     def reject(self):

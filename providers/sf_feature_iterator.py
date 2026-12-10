@@ -39,6 +39,53 @@ def _rect_is_valid_lonlat(rect) -> bool:
     )
 
 
+def _should_use_h3_coverage(rect, resolution) -> bool:
+    """True when H3_COVERAGE(_STRINGS) is safer than per-row boundary intersects.
+
+    Fine resolutions over large viewports can produce huge covering arrays;
+    fall back to ``ST_INTERSECTS(H3_CELL_TO_BOUNDARY(...))`` in those cases.
+    """
+    if resolution is None:
+        return False
+    try:
+        res = int(resolution)
+    except (TypeError, ValueError):
+        return False
+    if res < 0:
+        return False
+    lon = abs(rect.xMaximum() - rect.xMinimum())
+    lat = abs(rect.yMaximum() - rect.yMinimum())
+    area = lon * lat
+    if res <= 7:
+        return area <= 25.0
+    if res <= 9:
+        return area <= 2.0
+    if res <= 11:
+        return area <= 0.25
+    return area <= 0.05
+
+
+def _h3_viewport_predicate(quoted_geom: str, filter_rect, provider) -> str:
+    """Build an H3 map-extent SQL predicate (coverage when viable, else boundary)."""
+    wkt = filter_rect.asWktPolygon()
+    resolution = getattr(provider, "_h3_resolution", None)
+    if _should_use_h3_coverage(filter_rect, resolution):
+        res = int(resolution)
+        if getattr(provider, "_geo_column_type", "") == "TEXT":
+            return (
+                f"ARRAY_CONTAINS({quoted_geom}::VARIANT, "
+                f"H3_COVERAGE_STRINGS(ST_GEOGRAPHYFROMWKT('{wkt}'), {res}))"
+            )
+        return (
+            f"ARRAY_CONTAINS({quoted_geom}::VARIANT, "
+            f"H3_COVERAGE(ST_GEOGRAPHYFROMWKT('{wkt}'), {res}))"
+        )
+    return (
+        f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY({quoted_geom}), "
+        f"ST_GEOGRAPHYFROMWKT('{wkt}'))"
+    )
+
+
 class SFFeatureIterator(QgsAbstractFeatureIterator):
     def __init__(
         self,
@@ -284,9 +331,8 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                         )
                 elif self._provider._geo_column_type in ["NUMBER", "TEXT"]:
                     if _rect_is_valid_lonlat(filter_rect):
-                        filter_geom_clause = (
-                            f'ST_INTERSECTS(H3_CELL_TO_BOUNDARY({quoted_geom}), '
-                            f"ST_GEOGRAPHYFROMWKT('{filter_rect.asWktPolygon()}'))"
+                        filter_geom_clause = _h3_viewport_predicate(
+                            quoted_geom, filter_rect, self._provider
                         )
                     else:
                         QgsMessageLog.logMessage(
@@ -406,7 +452,12 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
 
             if has_geometry:
                 if self._provider._geo_column_type in ["NUMBER", "TEXT"]:
-                    filter_geo_type = f'H3_IS_VALID_CELL({quoted_geom})'
+                    # Load-time SFH3VectorDataProvider probe already validated
+                    # the column; skip per-fetch H3_IS_VALID_CELL when trusted.
+                    if getattr(self._provider, "_h3_trusted", False):
+                        filter_geo_type = f"{quoted_geom} IS NOT NULL"
+                    else:
+                        filter_geo_type = f"H3_IS_VALID_CELL({quoted_geom})"
                 elif getattr(self._provider, "_single_geom_layer", False) or not (
                     self._provider._geometry_type or ""
                 ).strip():
