@@ -148,6 +148,23 @@ Builds on batches 1-3. Use a project with SRID 0 drill holes (with a numeric `DE
 
 Pass criteria: styles apply with an editable tolerance; atlas export writes one PDF per blast id; the template opens with mine grids enabled and never overwrites a file.
 
+### Mine maps batch 5 (shared styles and Snowflake project storage)
+Builds on batches 1-4. Use a trial account with a role that can create a table and stage in a schema, and a second role (or machine) with read-only grants. Findings behind the design: [`mine-maps-sharing-spike.md`](mine-maps-sharing-spike.md); SQL and grants: [`mine-maps-sharing-setup.sql`](mine-maps-sharing-setup.sql). Run on QGIS 3.34, 3.44 and 4.x.
+
+1. With mine grids on, **Plugins → Snowflake → Sharing setup (shared styles and projects)...** shows the DDL for the chosen `DATABASE.SCHEMA`. **Create objects** creates `QGIS_LAYER_STYLES`, the `QGIS_PROJECTS` stage and `QGIS_PROJECT_CATALOG` only after you press it; a role without privileges shows the Snowflake error text and creates nothing. With mine grids off, no sharing menu entries or **Open From / Save To > Snowflake** exist.
+2. On a table layer: **Apply mine-map style...** → **Save to Snowflake...** (name, tick default). Repeat with another name; the default moves to the latest. Query `QGIS_LAYER_STYLES`: one row per name, `OWNER` is the saving user.
+3. On a second machine/role: **Load shared style...** lists the styles with author and updated time; **Apply** restyles the layer. A read-only role can load but gets a clear error on save.
+4. Native route: Layer Properties → Style → Save as Default → *Database* saves to the same table. Native *Load from database* showing an empty list is expected (see the spike).
+5. Tamper check: set a row's `QML` to include `<actionsetting .../>` and load it: it is refused, nothing is applied.
+6. Default autoload: enable the checkbox in Sharing setup, add the table again: the default style is applied and no query runs when it is off. Opening a saved project keeps its own styles.
+7. **Project → Save To → Snowflake...**: pick the location and a name. A `.qgz` appears on the stage and a catalog row is added. **Open From → Snowflake...** on another machine with a same-named connection opens it with imagery re-signing (`snowflake-imagery://`) and styles intact; layers reference `connection_name=`, never `authcfg=`.
+8. Save again after someone else saved: a prompt names the author and time and asks before overwriting; **No** keeps theirs. Saving over an existing name you never opened also asks.
+9. A project with a password or a pre-signed URL in a layer source is refused with the names of the offending settings.
+10. **Share project template...** uploads the bundled Drill and Blast template (or a `.qgz`) under a new name without changing the open project.
+11. Live-only checks: stage `PUT`/`GET` over your network, role grants (viewer cannot write), and the shared default style loading through QGIS' own hook on a real layer.
+
+Pass criteria: a style saved on one machine loads on another; a project round-trips through Snowflake with imagery and styles; no secrets in anything stored; nothing is overwritten silently; everything is hidden when mine grids are off.
+
 ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
 
 - #106 dynamic map-driven query pushdown

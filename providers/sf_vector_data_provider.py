@@ -332,6 +332,20 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._primary_key_is_valid = result
         return result
 
+    def styleStorageCapabilities(self):
+        """Offer "Save to database" in QGIS' style dialog when mine grids are on.
+
+        Only saving is advertised: a Python provider cannot return the style
+        list QGIS' own picker needs, so loading goes through the plugin dialog.
+        """
+        from ..local_grid import crs_resolver
+
+        if crs_resolver.is_enabled():
+            return Qgis.ProviderStyleStorageCapabilities(
+                Qgis.ProviderStyleStorageCapability.SaveToDatabase
+            )
+        return Qgis.ProviderStyleStorageCapabilities()
+
     def capabilities(self) -> QgsVectorDataProvider.Capabilities:
         base_capabilities = (
             QgsVectorDataProvider.Capability.CreateSpatialIndex

@@ -67,6 +67,9 @@ jobs:
       - name: Run mine-map styles, atlas and template tests
         run: python test/test_mine_styles.py -v
 
+      - name: Run mine-map sharing tests (styles and project storage)
+        run: python test/test_mine_sharing.py -v
+
       - name: Run repository precheck tests
         run: python test/test_precheck_repo.py -v
 

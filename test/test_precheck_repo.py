@@ -50,6 +50,7 @@ class TestRepositoryPrecheck(unittest.TestCase):
         self.assertIn("test/test_large_data.py", content)
         self.assertIn("test/test_imagery.py", content)
         self.assertIn("test/test_mine_styles.py", content)
+        self.assertIn("test/test_mine_sharing.py", content)
         self.assertIn("Compile check", content)
 
     def test_support_documents_exist_in_doc_folder(self):

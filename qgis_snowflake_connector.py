@@ -318,6 +318,16 @@ class QGISSnowflakeConnectorPlugin(object):
                 "Start a new Drill and Blast project from the bundled template",
                 "new_mine_map_from_template",
             ),
+            (
+                "Sharing setup (shared styles and projects)...",
+                "Choose where shared styles and projects live in Snowflake",
+                "open_sharing_setup",
+            ),
+            (
+                "Share project template...",
+                "Upload the Drill and Blast template or a .qgz file to Snowflake",
+                "share_project_template",
+            ),
         ):
             action = QAction(title, self.iface.mainWindow())
             action.setToolTip(tooltip)
@@ -342,10 +352,28 @@ class QGISSnowflakeConnectorPlugin(object):
                 Qgis.MessageLevel.Warning,
             )
 
+        self._set_project_storage(local_grid_crs.is_enabled())
         QgsProject.instance().layersAdded.connect(self._on_layers_added)
+
+    def _set_project_storage(self, enabled: bool) -> None:
+        """Project > Open From / Save To > Snowflake exists only with mine grids on."""
+        try:
+            from .local_grid.sharing import project_storage
+
+            if enabled:
+                project_storage.register()
+            else:
+                project_storage.unregister()
+        except Exception as e:  # nosec B110 - sharing is optional at init
+            QgsMessageLog.logMessage(
+                f"Snowflake project storage not updated: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
 
     def _on_mine_grids_toggled(self, enabled: bool) -> None:
         local_grid_crs.set_enabled(enabled)
+        self._set_project_storage(enabled)
         self.agent_action.setVisible(enabled)
         for action in self.mine_map_actions:
             action.setVisible(enabled)
@@ -382,6 +410,10 @@ class QGISSnowflakeConnectorPlugin(object):
                 "Snowflake Plugin",
                 Qgis.MessageLevel.Warning,
             )
+        if local_grid_crs.is_enabled():
+            from .local_grid.sharing.ui import apply_default_styles
+
+            apply_default_styles(layers, QgsProject.instance())
 
     def _selected_layers(self):
         if self.iface is None:
@@ -527,6 +559,7 @@ class QGISSnowflakeConnectorPlugin(object):
         dialog.exec()
 
     def unload(self):
+        self._set_project_storage(False)
         if self.provider:
             QgsApplication.processingRegistry().removeProvider(self.provider)
 

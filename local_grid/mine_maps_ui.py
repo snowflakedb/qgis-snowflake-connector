@@ -5,6 +5,7 @@ from __future__ import annotations
 from qgis.core import Qgis, QgsMapLayer, QgsProject
 from qgis.PyQt.QtWidgets import (
     QComboBox,
+    QHBoxLayout,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -74,14 +75,37 @@ class ApplyStyleDialog(QDialog):
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        save_shared = QPushButton("Save to Snowflake...")
+        save_shared.setToolTip(
+            "Save the layer's current style (apply a style first if needed) "
+            "to the shared style table"
+        )
+        load_shared = QPushButton("Load shared style...")
+        load_shared.setToolTip("Apply a style a colleague saved for this table")
+        save_shared.clicked.connect(self._save_shared)
+        load_shared.clicked.connect(self._load_shared)
+        shared_row = QHBoxLayout()
+        shared_row.addWidget(save_shared)
+        shared_row.addWidget(load_shared)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.hint)
+        layout.addLayout(shared_row)
         layout.addWidget(buttons)
 
         self.layer_combo.currentIndexChanged.connect(self._refresh)
         self.style_combo.currentIndexChanged.connect(self._refresh)
         self._refresh()
+
+    def _save_shared(self) -> None:
+        from .sharing import ui as sharing_ui
+
+        sharing_ui.save_layer_style(self, self.layer())
+
+    def _load_shared(self) -> None:
+        from .sharing import ui as sharing_ui
+
+        sharing_ui.load_shared_style(self, self.layer())
 
     def _refresh(self) -> None:
         meta = registry.get_style(self.style_combo.currentData())
@@ -245,3 +269,15 @@ def new_mine_map_from_template(iface) -> None:
         level=Qgis.MessageLevel.Info,
         duration=10,
     )
+
+
+def open_sharing_setup(iface) -> None:
+    from .sharing import ui as sharing_ui
+
+    sharing_ui.open_sharing_setup(iface)
+
+
+def share_project_template(iface) -> None:
+    from .sharing import ui as sharing_ui
+
+    sharing_ui.share_project(iface)

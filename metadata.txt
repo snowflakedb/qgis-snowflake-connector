@@ -20,7 +20,7 @@ repository=https://github.com/snowflakedb/qgis-snowflake-connector/
 # Recommended items:
 
 hasProcessingProvider=yes
-changelog=1.1.2 - Mine maps (local grid) batches 1–3 (feature-flagged):
+changelog=1.1.2 - Mine maps (local grid) batches 1–5 (feature-flagged):
  * Mine-grid CRS mapping (SRID 0 → engineering CRS), project CRS guard,
    Cartesian-aware Ask/Map brief.
  * Snowflake Agent dock (verification-first DATA_AGENT_RUN), X/Y and lat/lon
@@ -32,6 +32,9 @@ changelog=1.1.2 - Mine maps (local grid) batches 1–3 (feature-flagged):
  * Drill and Blast presentation: bundled QML styles (over/under-drill with an
    editable neutral tolerance, roads, equipment, topo contours), blast atlas
    layout with one PDF per blast, and a Drill and Blast project template.
+ * Sharing through Snowflake: shared layer styles (save/load, optional default
+   per table) and Open From / Save To Snowflake project storage with secret
+   scanning and overwrite checks.
  1.1.1 - Cortex Ask/Map brief hardening (release candidate):
  * Normalize AI_COMPLETE escapes (literal \\n / \\") for Ask SQL and Map brief
    section parsing; drop leftover escaped dumps from Other.
