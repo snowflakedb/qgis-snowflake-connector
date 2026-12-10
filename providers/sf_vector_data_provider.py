@@ -934,7 +934,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
                 context["primary_key_name"] = self.primary_key()
                 context["table_name"] = self._table_name
                 if not update_table_geometries(
-                    context, rows, self._geo_column_type
+                    context, rows, self._geo_column_type, self._srid
                 ):
                     all_ok = False
             self.reloadData()
@@ -943,9 +943,16 @@ class SFVectorDataProvider(QgsVectorDataProvider):
 
     @staticmethod
     def _unwrap_value(val):
-        """Convert QVariant / NULL sentinel to plain Python type for Snowflake."""
+        """Convert QVariant / NULL sentinel / Qt date types to plain Python
+        values the Snowflake connector can bind."""
         if isinstance(val, QVariant):
-            return None if val.isNull() else val.value()
+            val = None if val.isNull() else val.value()
+        if isinstance(val, QDateTime):
+            return val.toPyDateTime() if val.isValid() else None
+        if isinstance(val, QDate):
+            return val.toPyDate() if val.isValid() else None
+        if isinstance(val, QTime):
+            return val.toPyTime() if val.isValid() else None
         return val
 
     def changeAttributeValues(self, attr_map: typing.Dict[int, typing.Dict[int, typing.Any]]) -> bool:
@@ -1012,23 +1019,41 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             all_ok = not err
             if err:
                 self.pushError(err)
-            else:
-                for feat in flist:
-                    # Stamp the inserted feature with the PK value as its fid so
-                    # QGIS' edit buffer / attribute table correlates it with the
-                    # row that lands in Snowflake after reloadData().
-                    if self._primary_key:
-                        pk_val = self._unwrap_value(feat.attribute(self._primary_key))
-                        if pk_val is not None:
-                            try:
-                                feat.setId(int(pk_val))
-                            except (ValueError, TypeError):
-                                pass
             self.reloadData()
+            if not err:
+                self._stamp_inserted_feature_ids(flist)
             return all_ok, flist
         except Exception as e:
             self.pushError(f"addFeatures: {e}")
             return False, []
+
+    def _stamp_inserted_feature_ids(self, flist: typing.List[QgsFeature]) -> None:
+        """Give inserted features the same fid the reloaded cache assigns them.
+
+        Feature ids are positions in the fid-indexed cache (self._features), the
+        same numbering every edit method uses. Stamping the primary key value
+        instead would alias an unrelated row whenever pk != position.
+        """
+        pk_name = self._primary_key
+        if not pk_name:
+            return
+        try:
+            self._ensure_features_loaded()
+            fid_by_pk = {}
+            for cached in self._features:
+                fid_by_pk.setdefault(
+                    self._unwrap_value(cached.attribute(pk_name)), cached.id()
+                )
+            for feat in flist:
+                pk_val = self._unwrap_value(feat.attribute(pk_name))
+                if pk_val is not None and pk_val in fid_by_pk:
+                    feat.setId(fid_by_pk[pk_val])
+        except Exception as e:
+            QgsMessageLog.logMessage(
+                f"Could not map inserted features to feature ids: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
 
     def deleteFeatures(self, fids: typing.List[int]) -> bool:
         if not fids:

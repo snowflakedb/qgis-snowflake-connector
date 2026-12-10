@@ -30,6 +30,16 @@ changelog=1.1.2 - Spatial filters, large-table UX, and default-grade readiness:
  * Minimum snowflake-connector-python >= 4.7.2 with clearer missing/too-old
    stub messaging (no auto-pip); optional show_cortex_tools=false to hide
    experimental Ask / Map brief toolbar actions.
+ * Opt-in "Install dependencies" button/menu entry in the stub plugin
+   (background pip --target into the QGIS profile, QGIS's own interpreter;
+   still no automatic pip at load).
+ * Fixes from live end-to-end testing: export of non-4326 layers to GEOMETRY
+   (COPY no longer uses ST_SETSRID); a literal "\\N" string is no longer
+   exported as NULL; geometry edits use TO_GEOGRAPHY/TO_GEOMETRY; adding or
+   editing features with date/time values; feature ids are stable across
+   filtered requests on editable layers (edits can no longer hit the wrong
+   row); Export from an H3 layer writes the H3 cell index (NUMBER/TEXT
+   column); Ask Snowflake no longer leaves a trailing backslash in SQL.
  * Cross-platform CI (Windows/macOS) and QGIS Docker jobs; gated optional
    plugins.qgis.org upload; packager proposal and docs.qgis.org draft pages;
    homepage metadata points at the GitHub README.

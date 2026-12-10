@@ -16,7 +16,9 @@ ROWS_PER_FILE = 100_000
 STAGE_ROOT = "@~/qgis_export"
 CHUNK_PATTERN = "chunk_*.csv.gz"
 
-# Marker for SQL NULL; matches NULL_IF in the COPY file format below.
+# Default marker for SQL NULL. Snowflake applies NULL_IF to quoted fields too,
+# so exports pass a per-export token (see ``new_null_token``) to keep a real
+# ``\N`` string value intact.
 _NULL_FIELD = "\\N"
 
 _QT_DATE_FORMATS = {
@@ -51,12 +53,20 @@ def format_value(value, kind: str) -> typing.Optional[str]:
     return str(value)
 
 
-def csv_line(values: typing.Sequence[typing.Optional[str]]) -> str:
+def new_null_token() -> str:
+    """A NULL marker that cannot collide with real data."""
+    return f"__QGIS_NULL_{uuid.uuid4().hex}__"
+
+
+def csv_line(
+    values: typing.Sequence[typing.Optional[str]], null_token: str = _NULL_FIELD
+) -> str:
     """One CSV record: values always enclosed in ``"`` (quotes doubled), NULL
-    as a bare ``\\N``. Enclosed fields keep embedded newlines and commas."""
+    as a bare ``null_token``. Enclosed fields keep embedded newlines and
+    commas."""
     return (
         ",".join(
-            _NULL_FIELD if v is None else '"' + v.replace('"', '""') + '"'
+            null_token if v is None else '"' + v.replace('"', '""') + '"'
             for v in values
         )
         + "\n"
@@ -67,6 +77,7 @@ def write_gzip_csv_chunks(
     rows: typing.Iterable[typing.Sequence[typing.Optional[str]]],
     directory: Path,
     rows_per_file: int = ROWS_PER_FILE,
+    null_token: str = _NULL_FIELD,
 ) -> typing.Tuple[typing.List[Path], int]:
     """Write ``rows`` to ``chunk_0001.csv.gz``, ``chunk_0002.csv.gz``, ... in
     ``directory`` and return ``(paths, row_count)``.
@@ -89,7 +100,7 @@ def write_gzip_csv_chunks(
                     path, "wt", encoding="utf-8", newline="", compresslevel=1
                 )
                 in_file = 0
-            handle.write(csv_line(row))
+            handle.write(csv_line(row, null_token))
             in_file += 1
             total += 1
     finally:
@@ -108,14 +119,16 @@ def build_copy_sql(
     quoted_columns: typing.Sequence[str],
     select_expressions: typing.Sequence[str],
     stage_path: str,
+    null_token: str = _NULL_FIELD,
 ) -> str:
     """``COPY INTO`` that loads the staged CSV through ``select_expressions``
     (``$1`` is the first CSV column, ...), one per target column."""
+    null_if = null_token.replace("\\", "\\\\").replace("'", "''")
     return (
         f"COPY INTO {fq_table} ({', '.join(quoted_columns)}) "  # nosec B608 - fq_table and columns come from quote helpers; stage_path is a generated uuid path
         f"FROM (SELECT {', '.join(select_expressions)} FROM {stage_path}) "
         "FILE_FORMAT = (TYPE = CSV COMPRESSION = GZIP "
-        "FIELD_OPTIONALLY_ENCLOSED_BY = '\"' NULL_IF = ('\\\\N') "
+        f"FIELD_OPTIONALLY_ENCLOSED_BY = '\"' NULL_IF = ('{null_if}') "
         "EMPTY_FIELD_AS_NULL = FALSE ESCAPE_UNENCLOSED_FIELD = NONE) "
         "PURGE = TRUE"
     )
@@ -137,6 +150,7 @@ def stage_and_copy(
     select_expressions: typing.Sequence[str],
     directory: Path,
     log: typing.Optional[typing.Callable[[str], None]] = None,
+    null_token: str = _NULL_FIELD,
 ) -> int:
     """PUT the chunk files, COPY them into ``fq_table`` and always REMOVE the
     staged files. ``execute(sql)`` must return a cursor.
@@ -159,7 +173,11 @@ def stage_and_copy(
         except Exception as exc:
             raise StageUploadError(str(exc)) from exc
         return rows_loaded(
-            run(build_copy_sql(fq_table, quoted_columns, select_expressions, stage_path))
+            run(
+                build_copy_sql(
+                    fq_table, quoted_columns, select_expressions, stage_path, null_token
+                )
+            )
         )
     finally:
         try:

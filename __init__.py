@@ -45,12 +45,55 @@ __copyright__ = "(C) 2024 by Snowflake"
 
 
 class _StubPlugin:
-    """Minimal no-op plugin returned when required dependencies are missing."""
+    """Minimal plugin returned when required dependencies are missing.
+
+    Offers an opt-in "Install dependencies" action; nothing is installed
+    automatically at load (see GitHub issue #114).
+    """
+
+    _MENU = "&Snowflake Connector"
+
+    def __init__(self, iface=None):
+        self.iface = iface
+        self._action = None
+        self._installer = None
+
+    def install_dependencies(self):
+        from .helpers.dependency_installer import DependencyInstaller
+
+        if self._installer is None:
+            self._installer = DependencyInstaller(self.iface)
+        self._installer.start()
+
+    def push_message(self, text):
+        """Show *text* in the message bar with an Install button (best effort)."""
+        from qgis.core import Qgis
+        from qgis.PyQt.QtWidgets import QPushButton
+
+        bar = self.iface.messageBar()
+        item = bar.createMessage("Snowflake Connector", text)
+        button = QPushButton("Install dependencies")
+        button.clicked.connect(self.install_dependencies)
+        item.layout().addWidget(button)
+        bar.pushWidget(item, Qgis.MessageLevel.Critical)
+
     def initGui(self):
-        pass
+        try:
+            from qgis.PyQt.QtWidgets import QAction
+
+            self._action = QAction("Install dependencies", self.iface.mainWindow())
+            self._action.triggered.connect(self.install_dependencies)
+            self.iface.addPluginToMenu(self._MENU, self._action)
+        except Exception:  # nosec B110 - menu entry is a convenience only
+            self._action = None
 
     def unload(self):
-        pass
+        if self._action is not None:
+            try:
+                self.iface.removePluginMenu(self._MENU, self._action)
+            except Exception:  # nosec B110 - best-effort cleanup
+                pass
+            self._action = None
 
 
 def _dependency_diagnostics() -> str:
@@ -65,7 +108,15 @@ def _dependency_diagnostics() -> str:
     import importlib.metadata
     import importlib.util
 
-    lines = [f"  python: {sys.executable}"]
+    # sys.executable is the QGIS GUI binary on macOS/Windows, not a Python.
+    try:
+        from .helpers.dependency_installer import resolve_python
+
+        resolved = resolve_python()
+        interpreter = resolved[0] if resolved else "not resolved"
+    except Exception:  # nosec B110 - diagnostics are best-effort
+        interpreter = "unresolved"
+    lines = [f"  qgis executable: {sys.executable}", f"  python: {interpreter}"]
     for dist_name, module_name in (
         ("snowflake-connector-python", "snowflake.connector"),
         ("cryptography", "cryptography"),
@@ -91,6 +142,13 @@ def classFactory(iface):  # pylint: disable=invalid-name
     :param iface: A QGIS interface instance.
     :type iface: QgsInterface
     """
+    try:
+        from .helpers.dependency_installer import add_private_deps_to_path
+
+        add_private_deps_to_path()
+    except Exception:  # nosec B110 - never block plugin bootstrap
+        pass
+
     from .helpers.utils import (
         snowflake_connector_dependency_message,
         snowflake_connector_dependency_status,
@@ -107,19 +165,23 @@ def classFactory(iface):  # pylint: disable=invalid-name
         msg = snowflake_connector_dependency_message(dep_status, dep_detail)
         msg += "\nDependency diagnostics:\n" + _dependency_diagnostics()
         QgsMessageLog.logMessage(msg, "Snowflake Plugin", Qgis.MessageLevel.Critical)
+        stub = _StubPlugin(iface)
+        short = (
+            "snowflake-connector-python is missing. "
+            if dep_status == "missing"
+            else "snowflake-connector-python is too old. "
+        )
         try:
-            short = (
-                "snowflake-connector-python is missing. "
-                if dep_status == "missing"
-                else "snowflake-connector-python is too old. "
-            )
-            iface.messageBar().pushCritical(
-                "Snowflake Connector",
-                short + "See Log Messages (Snowflake Plugin) for install steps.",
-            )
-        except Exception:  # nosec B110 - message bar is best-effort; never block plugin bootstrap if iface is unavailable
-            pass
-        return _StubPlugin()
+            stub.push_message(short + "Click to install it, or see Log Messages.")
+        except Exception:
+            try:
+                iface.messageBar().pushCritical(
+                    "Snowflake Connector",
+                    short + "See Log Messages (Snowflake Plugin) for install steps.",
+                )
+            except Exception:  # nosec B110 - message bar is best-effort; never block plugin bootstrap if iface is unavailable
+                pass
+        return stub
 
     try:
         from .qgis_snowflake_connector import QGISSnowflakeConnectorPlugin

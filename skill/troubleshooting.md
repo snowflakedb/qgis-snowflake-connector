@@ -48,11 +48,17 @@ Outdated `cryptography` package. Fix, using QGIS's own interpreter (on Windows, 
 
 ### "snowflake-connector-python is missing" / "too old"
 
-The plugin no longer auto-installs dependencies. Install or upgrade with QGIS’s own interpreter:
+QGIS's "Install from ZIP" does not install pip dependencies, and the plugin never installs anything automatically. When the package is missing or too old, the plugin loads as a stub:
+
+- Click **Install dependencies** in the message bar (or **Plugins → Snowflake Connector → Install dependencies**). This runs `pip install --target` in the background into `<QGIS profile>/snowflake_connector_deps/pyX.Y` (not user site-packages), then asks you to restart QGIS. It is opt-in and uses QGIS's own interpreter, never `sys.executable` (which is the QGIS GUI binary on macOS/Windows and would relaunch QGIS, issue #114).
+- Or install manually with QGIS’s own interpreter. On macOS (.app) the interpreter needs `PYTHONHOME`:
 ```bash
-python -m pip install --upgrade \
+PYTHONHOME=/Applications/QGIS.app/Contents/Frameworks \
+/Applications/QGIS.app/Contents/MacOS/python3.12 -m pip install --upgrade \
   "snowflake-connector-python>=4.7.2" cryptography pyopenssl
 ```
+On Windows use the OSGeo4W Shell; elsewhere run `python -m pip install --upgrade "snowflake-connector-python>=4.7.2" cryptography pyopenssl` with QGIS's Python.
+
 Then restart QGIS. Full diagnostics (resolved versions and paths) are written to **Log Messages → Snowflake Plugin**.
 
 ## Data Issues

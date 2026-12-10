@@ -466,11 +466,18 @@ def snowflake_connector_dependency_message(status: str, detail) -> str:
         )
     else:
         reason = f"Dependency check failed for {SNOWFLAKE_CONNECTOR_PACKAGE}."
+    try:
+        from .dependency_installer import manual_install_command
+
+        command = manual_install_command()
+    except Exception:  # nosec B110 - fall back to the generic command
+        command = f"python -m pip install --upgrade \"{pin}\" cryptography pyopenssl"
     return (
         f"Snowflake Connector: {reason}\n"
-        "Install or upgrade with QGIS's own Python interpreter "
-        "(on Windows, the OSGeo4W Shell):\n"
-        f"  python -m pip install --upgrade \"{pin}\" cryptography pyopenssl\n"
+        "Click 'Install dependencies' in the message bar (or Plugins > "
+        "Snowflake Connector), or install manually with QGIS's own Python "
+        "interpreter (on Windows, the OSGeo4W Shell):\n"
+        f"  {command}\n"
         "Then restart QGIS.\n"
         f"Details: {TROUBLESHOOTING_DOC_URL}"
     )

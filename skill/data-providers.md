@@ -136,3 +136,7 @@ H3 and custom SQL layers are read-only. Editing (AddFeatures, ChangeGeometries, 
 ## reloadData()
 
 Resets: `_features=[]`, `_features_loaded=False`, `_feature_count=None`, `_extent=None`, `_fields=None`, then calls `connect_database()` for fresh connection. Called on refresh and project reopen.
+
+## Feature ids and edits
+
+Feature ids are positions in the provider's fid-indexed cache (`_features`); `changeGeometryValues`, `changeAttributeValues` and `deleteFeatures` resolve a fid to the primary key through it. To keep one numbering, on an edit-capable layer (`ChangeAttributeValues` capability: primary key, not row-capped, not map-extent) a filtered request (filter rect, expression, subset of attributes, no geometry) first loads the full cache and is then served from it (`_should_preload_feature_cache` in `sf_feature_iterator.py`). A filtered SQL query would otherwise number its rows 0..n and a selection made from it would hit the wrong row on edit. `addFeatures` stamps inserted features with their position in the reloaded cache (`_stamp_inserted_feature_ids`), never with the primary key value. `_unwrap_value` converts `QDate`/`QDateTime`/`QTime` to Python `date`/`datetime`/`time` before binding. Geometry edits convert the bound WKT with `TO_GEOGRAPHY(TO_VARCHAR(v.g))` / `TO_GEOMETRY(TO_VARCHAR(v.g))`.

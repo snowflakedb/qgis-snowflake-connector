@@ -230,6 +230,9 @@ class _FakeProvider:
     def subsetString(self):
         return ""
 
+    def capabilities(self):
+        return 0
+
     def compiledSubsetString(self):
         return None
 
@@ -310,6 +313,16 @@ def _install_stubs(testcase):
         "QgsGeometry", "QgsWkbTypes", "QgsField",
     ):
         setattr(core, name, type(name, (_Any,), {}))
+    core.QgsCoordinateTransform = type(
+        "QgsCoordinateTransform",
+        (_Any,),
+        {"isShortCircuited": lambda self_: True},
+    )
+    core.QgsVectorDataProvider = type(
+        "QgsVectorDataProvider",
+        (),
+        {"Capability": type("Capability", (), {"ChangeAttributeValues": 1})},
+    )
     core.QgsAbstractFeatureIterator = _Base
     core.QgsFeatureRequest = _FakeRequest
     core.QgsMessageLog = type(
@@ -440,6 +453,31 @@ class TestFeatureIteratorQueryShape(unittest.TestCase):
         raw_part = query[query.index("from (select * from ("):]
         self.assertNotIn("H3_CELL_TO_BOUNDARY", raw_part)
 
+    def test_filtered_request_on_edit_capable_layer_is_served_from_cache(self):
+        module = _load_iterator_module(self)
+        calls = []
+
+        class _Editable(_FakeProvider):
+            def capabilities(self):
+                return 1
+
+            def getFeatures(self_, request):
+                calls.append(request)
+                self_._features_loaded = True
+                return iter(())
+
+        provider = _Editable()
+        source = type("S", (), {"get_provider": lambda self_: provider,
+                                "_provider": provider})()
+        iterator = module.SFFeatureIterator(source, _FakeRequest(expression="x"))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(hasattr(iterator, "final_query"))
+        self.assertEqual(provider.queries, [])
+
+    def test_filtered_request_on_read_only_layer_still_queries_sql(self):
+        query = self._final_query(request=_FakeRequest(expression="x"))
+        self.assertIn("NAME = 'x'", query)
+
     def test_single_geom_layer_uses_null_check_without_collection_skip(self):
         module = _load_iterator_module(self)
         provider = _FakeProvider(_single_geom_layer=True)
@@ -493,7 +531,7 @@ class TestBatchedEditsAndSridLookup(unittest.TestCase):
         self.assertEqual(kind, "params")
         self.assertEqual(
             first["query"][: first["query"].index("VALUES")],
-            "UPDATE T SET GEOM = v.g::GEOGRAPHY FROM "
+            "UPDATE T SET GEOM = TO_GEOGRAPHY(TO_VARCHAR(v.g)) FROM "
             "(SELECT column1 AS pk, column2 AS g FROM ",
         )
         self.assertTrue(first["query"].endswith(") v WHERE T.ID = v.pk"))
@@ -692,6 +730,40 @@ class TestBulkLoad(unittest.TestCase):
             '"abcd",\\N,"say ""hi"",\nnext","{""a"": [1, 2]}",""\n',
         )
 
+    def test_csv_line_custom_null_token_keeps_literal_backslash_n(self):
+        token = self.mod.new_null_token()
+        self.assertNotEqual(token, "\\N")
+        self.assertEqual(
+            self.mod.csv_line(["\\N", None], token), f'"\\N",{token}\n'
+        )
+
+    def test_null_token_reaches_csv_and_copy_sql(self):
+        import gzip
+        import tempfile
+
+        token = self.mod.new_null_token()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _ = self.mod.write_gzip_csv_chunks(
+                [["\\N", None]], Path(tmp), null_token=token
+            )
+            with gzip.open(paths[0], "rt", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), f'"\\N",{token}\n')
+        sql = self.mod.build_copy_sql("T", ["A"], ["$1"], "@~/s/", token)
+        self.assertIn(f"NULL_IF = ('{token}')", sql)
+        self.assertNotIn("\\\\N", sql)
+        execute, statements = self._executor(copy_rows=[])
+        self.mod.stage_and_copy(
+            execute, "T", ["A"], ["$1"], Path("/tmp/x"), null_token=token
+        )
+        self.assertIn(f"NULL_IF = ('{token}')", statements[1])
+
+    def test_algorithm_uses_per_export_null_token(self):
+        content = (ROOT / "qgis_snowflake_connector_algorithm.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("null_token = new_null_token()", content)
+        self.assertIn("null_token=null_token", content)
+
     def test_chunks_roll_over_and_roundtrip(self):
         import gzip
         import tempfile
@@ -825,7 +897,327 @@ class TestBulkLoad(unittest.TestCase):
         self.assertIn("if rows_inserted is None:", content)
         self.assertIn('select_expressions.append(f"PARSE_JSON(${position})")', content)
         self.assertIn("ST_GEOGFROMWKB(TO_BINARY($1, 'HEX'))", content)
-        self.assertIn("ST_SETSRID(ST_GEOMETRYFROMWKB(TO_BINARY($1, 'HEX'))", content)
+        # ST_SETSRID is not allowed inside COPY: use the 2-argument constructor.
+        self.assertIn(
+            "ST_GEOMETRYFROMWKB(TO_BINARY($1, 'HEX'), {int(source_srid)})", content
+        )
+        stage_body = content.split("def _insert_via_stage(")[1].split(
+            "def _insert_via_values("
+        )[0]
+        self.assertNotIn("ST_SETSRID", stage_body)
+
+
+def _extract_source(
+    path: Path, *names: str, class_name: str = "", namespace: dict = None
+) -> dict:
+    """Exec selected top-level assignments/functions (or class methods) of a
+    plugin module that cannot be imported without QGIS; return the namespace."""
+    import ast
+    import textwrap
+
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    body = tree.body
+    if class_name:
+        body = next(
+            node for node in body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        ).body
+    chunks = []
+    for node in body:
+        node_name = (
+            node.name
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            else next(
+                (t.id for t in getattr(node, "targets", []) if hasattr(t, "id")), ""
+            )
+        )
+        if node_name in names:
+            chunks.append(ast.get_source_segment(source, node))
+    namespace = dict(namespace or {})
+    namespace.setdefault("typing", __import__("typing"))
+    exec(textwrap.dedent("\n\n".join(chunks)), namespace)  # noqa: S102
+    return namespace
+
+
+class TestGeometryEditSql(unittest.TestCase):
+    def test_geometry_value_expression_converts_text_without_cast(self):
+        ns = _extract_source(
+            ROOT / "helpers" / "data_base.py",
+            "_GEO_CONVERTER",
+            "_geometry_value_expression",
+        )
+        expr = ns["_geometry_value_expression"]
+        self.assertEqual(expr("GEOGRAPHY"), "TO_GEOGRAPHY(TO_VARCHAR(v.g))")
+        self.assertEqual(expr("GEOMETRY"), "TO_GEOMETRY(TO_VARCHAR(v.g))")
+        self.assertEqual(expr("GEOMETRY", "3857"), "TO_GEOMETRY(TO_VARCHAR(v.g), 3857)")
+        self.assertEqual(expr("GEOMETRY", 0), "TO_GEOMETRY(TO_VARCHAR(v.g))")
+        self.assertEqual(expr("GEOGRAPHY", 4326), "TO_GEOGRAPHY(TO_VARCHAR(v.g))")
+        self.assertEqual(expr(None), "v.g")
+        content = (ROOT / "helpers" / "data_base.py").read_text(encoding="utf-8")
+        self.assertNotIn("::GEOGRAPHY", content)
+        self.assertIn("SET {geom} = {geom_value} ", content)
+
+
+class TestUnwrapValue(unittest.TestCase):
+    def test_qt_date_types_become_python_types(self):
+        import datetime
+
+        class QVariant:
+            def __init__(self, value=None, null=False):
+                self._value, self._null = value, null
+
+            def isNull(self):
+                return self._null
+
+            def value(self):
+                return self._value
+
+        class _Temporal:
+            def __init__(self, py, valid=True):
+                self._py, self._valid = py, valid
+
+            def isValid(self):
+                return self._valid
+
+        class QDate(_Temporal):
+            def toPyDate(self):
+                return self._py
+
+        class QDateTime(_Temporal):
+            def toPyDateTime(self):
+                return self._py
+
+        class QTime(_Temporal):
+            def toPyTime(self):
+                return self._py
+
+        ns = _extract_source(
+            ROOT / "providers" / "sf_vector_data_provider.py",
+            "_unwrap_value",
+            class_name="SFVectorDataProvider",
+            namespace={
+                "QVariant": QVariant, "QDate": QDate,
+                "QDateTime": QDateTime, "QTime": QTime,
+            },
+        )
+        unwrap = ns["_unwrap_value"]
+        day = datetime.date(2024, 1, 2)
+        stamp = datetime.datetime(2024, 1, 2, 3, 4, 5)
+        at = datetime.time(3, 4, 5)
+        self.assertEqual(unwrap(QDate(day)), day)
+        self.assertEqual(unwrap(QDateTime(stamp)), stamp)
+        self.assertEqual(unwrap(QTime(at)), at)
+        self.assertEqual(unwrap(QVariant(QDate(day))), day)
+        self.assertIsNone(unwrap(QVariant(null=True)))
+        self.assertIsNone(unwrap(QDate(day, valid=False)))
+        self.assertEqual(unwrap(7), 7)
+        self.assertEqual(unwrap("x"), "x")
+
+
+class TestStableFeatureIds(unittest.TestCase):
+    def test_preload_decision(self):
+        ns = _extract_source(
+            ROOT / "providers" / "sf_feature_iterator.py",
+            "_should_preload_feature_cache",
+        )
+        decide = ns["_should_preload_feature_cache"]
+        base = dict(
+            edit_capable=True,
+            features_loaded=False,
+            extent_mode=False,
+            viewport_candidate=False,
+            identity_transform=True,
+            is_filtered_request=True,
+        )
+        self.assertTrue(decide(**base))
+        for key, value in (
+            ("edit_capable", False),
+            ("features_loaded", True),
+            ("extent_mode", True),
+            ("viewport_candidate", True),
+            ("identity_transform", False),
+            ("is_filtered_request", False),
+        ):
+            self.assertFalse(decide(**{**base, key: value}), key)
+
+    def test_iterator_preloads_cache_before_filtered_requests(self):
+        content = (ROOT / "providers" / "sf_feature_iterator.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("_should_preload_feature_cache(", content)
+        preload = content.index("is_filtered_request = (")
+        sql_branch = content.index("geom_column = self._provider.get_geometry_column()")
+        self.assertLess(preload, sql_branch)
+
+    def test_inserted_features_get_cache_positions_not_pk_values(self):
+        class Feat:
+            def __init__(self, fid, pk):
+                self._id, self._pk = fid, pk
+
+            def id(self):
+                return self._id
+
+            def setId(self, fid):
+                self._id = fid
+
+            def attribute(self, name):
+                return self._pk
+
+        class Log:
+            @staticmethod
+            def logMessage(*args):
+                raise AssertionError(args)
+
+        ns = _extract_source(
+            ROOT / "providers" / "sf_vector_data_provider.py",
+            "_stamp_inserted_feature_ids",
+            class_name="SFVectorDataProvider",
+            namespace={"QgsFeature": Feat, "QgsMessageLog": Log, "Qgis": object},
+        )
+
+        class Provider:
+            _primary_key = "ID"
+            _stamp = ns["_stamp_inserted_feature_ids"]
+
+            def __init__(self):
+                # primary keys 100/200/300 sit at positions 0/1/2
+                self._features = [Feat(0, 100), Feat(1, 200), Feat(2, 300)]
+
+            def _ensure_features_loaded(self):
+                pass
+
+            @staticmethod
+            def _unwrap_value(val):
+                return val
+
+        inserted = [Feat(-1, 300), Feat(-2, 999), Feat(-3, None)]
+        Provider()._stamp(inserted)
+        self.assertEqual([f.id() for f in inserted], [2, -2, -3])
+        content = (ROOT / "providers" / "sf_vector_data_provider.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("feat.setId(int(pk_val))", content)
+
+
+class TestH3Export(unittest.TestCase):
+    def _h3(self):
+        import importlib
+
+        _install_stubs(self)
+        return importlib.import_module("sfx.helpers.h3_export")
+
+    def test_cell_text_and_expressions(self):
+        h3 = self._h3()
+        self.assertTrue(h3.is_h3_column_type("number"))
+        self.assertTrue(h3.is_h3_column_type("TEXT"))
+        self.assertFalse(h3.is_h3_column_type("GEOGRAPHY"))
+        self.assertFalse(h3.is_h3_column_type(None))
+        self.assertIsNone(h3.h3_cell_text(None))
+        self.assertEqual(h3.h3_cell_text(612846778513358847), "612846778513358847")
+        self.assertEqual(h3.h3_cell_text(6.0e17), "600000000000000000")
+        self.assertEqual(h3.h3_cell_text("872830828ffffff"), "872830828ffffff")
+        self.assertEqual(h3.h3_copy_expression("NUMBER"), "TO_NUMBER($1)")
+        self.assertEqual(h3.h3_copy_expression("TEXT"), "$1")
+
+    def test_values_literals(self):
+        h3 = self._h3()
+        self.assertEqual(
+            h3.h3_values_literal("NUMBER", 612846778513358847), "612846778513358847"
+        )
+        self.assertEqual(h3.h3_values_literal("NUMBER", None), "NULL")
+        self.assertEqual(h3.h3_values_literal("NUMBER", "abc"), "NULL")
+        self.assertEqual(
+            h3.h3_values_literal("TEXT", "872830828ffffff"), "'872830828ffffff'"
+        )
+        self.assertEqual(h3.h3_values_literal("TEXT", "a'b"), "'a''b'")
+
+    def _algorithm_methods(self):
+        import importlib
+
+        _install_stubs(self)
+        sql_helpers = importlib.import_module("sfx.helpers.sql")
+
+        class QMetaType:
+            class Type:
+                QString = "string"
+                Int = "int"
+                Double = "double"
+
+        return _extract_source(
+            ROOT / "qgis_snowflake_connector_algorithm.py",
+            "get_create_table_query",
+            "_export_attribute_fields",
+            "get_field_type_from_code_type",
+            class_name="QGISSnowflakeConnectorAlgorithm",
+            namespace={
+                "QMetaType": QMetaType,
+                "quote_identifier": sql_helpers.quote_identifier,
+                "qualified_table_name": sql_helpers.qualified_table_name,
+            },
+        )
+
+    def _source(self):
+        class Field:
+            def __init__(self, name, kind):
+                self._name, self._kind = name, kind
+
+            def name(self):
+                return self._name
+
+            def type(self):
+                return self._kind
+
+            def subType(self):
+                return self._kind
+
+        class Source:
+            def fields(self_):
+                return [Field("H3_INDEX", "string"), Field("NAME", "string"),
+                        Field("CNT", "int")]
+
+        return Source()
+
+    def _algorithm(self):
+        ns = self._algorithm_methods()
+
+        class Algorithm:
+            get_create_table_query = ns["get_create_table_query"]
+            get_field_type_from_code_type = ns["get_field_type_from_code_type"]
+            _export_attribute_fields = staticmethod(ns["_export_attribute_fields"])
+
+        return Algorithm()
+
+    def test_create_table_uses_h3_column_type_and_skips_cell_field(self):
+        alg = self._algorithm()
+        for h3_type in ("NUMBER", "TEXT"):
+            query = alg.get_create_table_query(
+                geom_column="CELL", source=self._source(), is_snowflake_layer=False,
+                database_name="DB", schema_name="S", table_name="T",
+                h3_column_type=h3_type, h3_source_field="H3_INDEX",
+            )
+            self.assertIn(f"(CELL {h3_type},", query)
+            self.assertNotIn("H3_INDEX", query)
+            self.assertNotIn("GEOGRAPHY", query)
+            self.assertIn("NAME TEXT", query)
+
+    def test_create_table_default_is_still_geography(self):
+        query = self._algorithm().get_create_table_query(
+            geom_column="GEOM", source=self._source(), is_snowflake_layer=False,
+            database_name="DB", schema_name="S", table_name="T",
+        )
+        self.assertIn("(GEOM GEOGRAPHY,", query)
+        self.assertIn("H3_INDEX TEXT", query)
+
+    def test_algorithm_wires_h3_export_through_both_loaders(self):
+        content = (ROOT / "qgis_snowflake_connector_algorithm.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("def _h3_source(", content)
+        self.assertEqual(content.count("h3_source=h3_source,"), 2)
+        self.assertIn("geom_expr = h3_copy_expression(h3_source[0])", content)
+        self.assertIn("h3_values_literal(h3_source[0], cell)", content)
+        self.assertIn("h3_cell_text(cell)", content)
 
 
 if __name__ == "__main__":

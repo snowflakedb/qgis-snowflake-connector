@@ -128,9 +128,20 @@ For deep dives into specific subsystems, see the companion files:
 - [connection-manager.md](connection-manager.md) -- Connection lifecycle, auth types, reconnect, QUERY_TAG telemetry
 - [data-providers.md](data-providers.md) -- Provider hierarchy, fields, features, H3 conversion
 - [export-algorithm.md](export-algorithm.md) -- Export to Snowflake, H3-aware export, VARIANT handling
+- [regression-tests.md](regression-tests.md) -- Test layers, live end-to-end suite, manual UI checklist
 - [troubleshooting.md](troubleshooting.md) -- Common errors, debugging strategies, known issues
 
+## Regression rule (mandatory)
+
+Whenever a new feature or capability is added (or existing behaviour changes), you MUST:
+
+1. **Add or update tests** for it: pure-Python tests in `test/test_*.py` and, for anything that touches Snowflake, providers, Processing algorithms, export/edit paths, dependencies or QGIS registration, a test in `test/e2e_regression.py` (plus a line in the manual checklist if it is UI-only).
+2. **Run the regression tests before declaring the work done**: the Layer 1 commands, and the live suite (`test/e2e_regression.py`, at least the install and read-only tiers; the write tier too when export/edit/Processing-write code changed) as described in [regression-tests.md](regression-tests.md). Do not claim "end-to-end tested" unless the live suite was actually run; state which tiers ran and which were skipped (and why, e.g. MFA connection, write tier not approved).
+3. **Report results honestly**: list tiers run, pass/fail/skip counts, and anything not covered. Never run write-tier tests against an account without the owner's go-ahead.
+
 ## Testing
+
+Full map of test layers, how to run the live suite, and the manual UI checklist: [regression-tests.md](regression-tests.md).
 
 Tests live in `test/test_issue_regressions.py` and `test/test_extent_mode_and_cortex.py`. They use source-file assertions and pure-helper unit tests (no Snowflake connection needed):
 

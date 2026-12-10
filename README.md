@@ -13,7 +13,7 @@ The plugin can be installed using the QGIS plugin manager.
 
 For a tagged release ZIP (built by CI, not GitHub’s auto source archive), open [Releases](https://github.com/snowflakedb/qgis-snowflake-connector/releases), download **qgis-snowflake-connector.zip**, then use **Plugins → Install from ZIP**.
 
-**Dependency:** QGIS’s Python environment needs `snowflake-connector-python` ≥ 4.7.2 (plus a matching `cryptography` / `pyOpenSSL` pair). If it is missing or too old, the plugin loads as a stub and writes install steps to **Log Messages → Snowflake Plugin**. See [skill/troubleshooting.md](skill/troubleshooting.md).
+**Dependency:** QGIS’s Python environment needs `snowflake-connector-python` ≥ 4.7.2 (plus a matching `cryptography` / `pyOpenSSL` pair). If it is missing or too old, the plugin loads as a stub, offers an opt-in **Install dependencies** button in the message bar (and under **Plugins → Snowflake Connector**), and writes install steps to **Log Messages → Snowflake Plugin**. Restart QGIS after installing. See [skill/troubleshooting.md](skill/troubleshooting.md).
 
 > **Upgrading an existing installation:** after updating the plugin to a new version, fully restart QGIS. QGIS registers the Snowflake vector data provider once per session and cannot replace it while running, so a running session keeps using the previously loaded provider code until QGIS is restarted. The plugin logs a warning in the `Snowflake Plugin` message log when a restart is required to finish an upgrade.
 

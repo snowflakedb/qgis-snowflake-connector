@@ -2054,13 +2054,17 @@ class TestEditingOperations(unittest.TestCase):
                       "reloadData must emit dataChanged to refresh QGIS caches")
 
     def test_add_features_sets_feature_id(self):
-        """addFeatures must stamp each inserted feature with its PK as fid."""
+        """addFeatures must stamp each inserted feature with the fid the
+        reloaded cache assigns it (its position), not the raw PK value."""
         content = self._get_provider_content()
         idx = content.index("def addFeatures(self")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
-        self.assertIn("feat.setId(", body,
-                      "addFeatures must assign fid from the PK value on success")
+        self.assertIn("_stamp_inserted_feature_ids(", body,
+                      "addFeatures must assign fids on success")
+        self.assertNotIn("feat.setId(int(pk_val))", content)
+        helper = content[content.index("def _stamp_inserted_feature_ids("):]
+        self.assertIn("feat.setId(", helper)
 
     def test_default_value_clause_implemented_for_primary_key(self):
         """Provider must implement defaultValueClause() to advertise the auto-ID default."""
@@ -2258,7 +2262,7 @@ class TestSpatialFilterPushdownGuard(unittest.TestCase):
         for name in [
             "QgsAbstractFeatureIterator", "QgsCoordinateTransform",
             "QgsCsException", "QgsFeature", "QgsFeatureRequest",
-            "QgsGeometry", "QgsMessageLog", "Qgis",
+            "QgsGeometry", "QgsMessageLog", "QgsVectorDataProvider", "Qgis",
         ]:
             setattr(qgis_core, name, type(name, (), {}))
         qgis_pkg = types.ModuleType("qgis")
@@ -2642,8 +2646,9 @@ class TestEditCacheGuards(unittest.TestCase):
 
     def test_edit_methods_call_ensure_and_guard(self):
         content = self._provider()
-        # All three edit methods repopulate the cache before indexing it.
-        self.assertEqual(content.count("self._ensure_features_loaded()"), 3)
+        # All three edit methods, plus the fid stamping after addFeatures,
+        # repopulate the cache before indexing it.
+        self.assertEqual(content.count("self._ensure_features_loaded()"), 4)
         # changeGeometryValues bounds-checks the key it indexes.
         self.assertIn("if f_key < 0 or f_key >= len(self._features):", content)
         # deleteFeatures bounds-checks each fid too.

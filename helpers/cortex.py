@@ -92,10 +92,12 @@ def normalize_cortex_text(text: Optional[str]) -> str:
     result = str(text).strip()
     if len(result) >= 2 and result[0] == result[-1] == '"':
         result = result[1:-1].strip()
-    if result.startswith('"'):
-        result = result[1:].lstrip()
-    if result.endswith('"'):
-        result = result[:-1].rstrip()
+    else:
+        if result.startswith('"'):
+            result = result[1:].lstrip()
+        # A quote preceded by a backslash is an escaped identifier quote.
+        if result.endswith('"') and not result.endswith('\\"'):
+            result = result[:-1].rstrip()
     # Collapse JSON-style escapes. Do doubled backslashes first so "\\n"
     # becomes a real newline instead of a leftover "\n" pair. Also unescape
     # \" even when the response has no literal \n (common in Ask SQL).

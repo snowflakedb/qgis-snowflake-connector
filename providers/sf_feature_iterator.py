@@ -21,6 +21,7 @@ from qgis.core import (
     QgsFeatureRequest,
     QgsGeometry,
     QgsMessageLog,
+    QgsVectorDataProvider,
     Qgis,
 )
 from ..helpers.mappings import mapping_geometry_type_to_dimension
@@ -63,6 +64,31 @@ def _should_use_h3_coverage(rect, resolution) -> bool:
     if res <= 11:
         return area <= 0.25
     return area <= 0.05
+
+
+def _should_preload_feature_cache(
+    edit_capable: bool,
+    features_loaded: bool,
+    extent_mode: bool,
+    viewport_candidate: bool,
+    identity_transform: bool,
+    is_filtered_request: bool,
+) -> bool:
+    """True when a filtered request must first load the shared feature cache.
+
+    Feature ids are positions in the shared cache, and edits resolve ids
+    through it. A filtered query numbers its own rows 0..n, so on an
+    edit-capable layer the request is served from the cache instead, which
+    keeps every request on the same numbering.
+    """
+    return (
+        edit_capable
+        and is_filtered_request
+        and not features_loaded
+        and not extent_mode
+        and not viewport_candidate
+        and identity_transform
+    )
 
 
 def _is_geometry_collection_wkb(wkb) -> bool:
@@ -188,6 +214,43 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 self._index = 0
                 return
             elif not self._provider._features_loaded:
+                for _ in self._provider.getFeatures(QgsFeatureRequest()):
+                    pass
+
+        # Edit-capable layers: ids of a filtered query would be positions in
+        # that query's own result, not in the cache edits resolve them through.
+        # Load the full cache first so the request below is served from it.
+        if self._request.filterType() not in (
+            QgsFeatureRequest.FilterType.FilterFid,
+            QgsFeatureRequest.FilterType.FilterFids,
+        ):
+            request_flags = self._request.flags()
+            expression_filter = (
+                self._request.filterType()
+                == QgsFeatureRequest.FilterType.FilterExpression
+                and bool(self._request.filterExpression().expression())
+            )
+            is_filtered_request = (
+                not filter_rect.isNull()
+                or expression_filter
+                or bool(request_flags & QgsFeatureRequest.Flag.NoGeometry)
+                or bool(request_flags & QgsFeatureRequest.Flag.SubsetOfAttributes)
+            )
+            if (
+                is_filtered_request
+                and not self._provider._features_loaded
+                and _should_preload_feature_cache(
+                    edit_capable=bool(
+                        self._provider.capabilities()
+                        & QgsVectorDataProvider.Capability.ChangeAttributeValues
+                    ),
+                    features_loaded=self._provider._features_loaded,
+                    extent_mode=self._extent_mode,
+                    viewport_candidate=self._viewport_candidate,
+                    identity_transform=self._transform.isShortCircuited(),
+                    is_filtered_request=is_filtered_request,
+                )
+            ):
                 for _ in self._provider.getFeatures(QgsFeatureRequest()):
                     pass
 

@@ -1125,7 +1125,28 @@ def _edit_op_tag(context_information: dict) -> str:
 # Snowflake's SQL text size limit even with large WKT geometries.
 EDIT_BATCH_ROWS = 500
 
-_GEO_CAST = {"GEOGRAPHY": "::GEOGRAPHY", "GEOMETRY": "::GEOMETRY"}
+_GEO_CONVERTER = {"GEOGRAPHY": "TO_GEOGRAPHY", "GEOMETRY": "TO_GEOMETRY"}
+
+
+def _geometry_value_expression(
+    geo_column_type: typing.Optional[str], srid: typing.Any = None
+) -> str:
+    """SQL turning the bound WKT text ``v.g`` into the column's geo type.
+
+    GEOMETRY keeps the layer SRID (WKT carries none), otherwise an edited
+    row would silently drop to SRID 0.
+    """
+    converter = _GEO_CONVERTER.get(geo_column_type or "")
+    if converter is None:
+        return "v.g"
+    if geo_column_type == "GEOMETRY":
+        try:
+            srid_int = int(srid)
+        except (TypeError, ValueError):
+            srid_int = 0
+        if srid_int > 0:
+            return f"{converter}(TO_VARCHAR(v.g), {srid_int})"
+    return f"{converter}(TO_VARCHAR(v.g))"
 
 
 def _values_rows(row_count: int, width: int) -> str:
@@ -1137,6 +1158,7 @@ def update_table_geometries(
     context_information: dict,
     rows: typing.List[tuple],
     geo_column_type: typing.Optional[str] = None,
+    srid: typing.Any = None,
 ) -> bool:
     """Updates the geometry of many rows with one UPDATE ... FROM VALUES per chunk.
 
@@ -1144,7 +1166,8 @@ def update_table_geometries(
         context_information: Dict with keys: table_name, column_geom,
             primary_key_name, connection_name.
         rows: ``(geometry_wkt, primary_key_value)`` tuples.
-        geo_column_type: ``GEOGRAPHY`` or ``GEOMETRY`` (cast applied to the WKT).
+        geo_column_type: ``GEOGRAPHY`` or ``GEOMETRY`` (converter applied to the WKT).
+        srid: SRID applied to GEOMETRY values.
 
     Returns:
         True on success, False on error.
@@ -1154,11 +1177,11 @@ def update_table_geometries(
         table = quote_identifier(context_information["table_name"])
         geom = quote_identifier(context_information["column_geom"])
         pk = quote_identifier(context_information["primary_key_name"])
-        cast = _GEO_CAST.get(geo_column_type or "", "")
+        geom_value = _geometry_value_expression(geo_column_type, srid)
         for start in range(0, len(rows), EDIT_BATCH_ROWS):
             chunk = rows[start:start + EDIT_BATCH_ROWS]
             update_sql = (
-                f"UPDATE {table} SET {geom} = v.g{cast} "  # nosec B608 - identifiers escaped via quote_identifier; cast from a fixed mapping; values bound as params
+                f"UPDATE {table} SET {geom} = {geom_value} "  # nosec B608 - identifiers escaped via quote_identifier; converter from a fixed mapping; values bound as params
                 f"FROM (SELECT column1 AS pk, column2 AS g "
                 f"FROM VALUES {_values_rows(len(chunk), 2)}) v "
                 f"WHERE {table}.{pk} = v.pk"

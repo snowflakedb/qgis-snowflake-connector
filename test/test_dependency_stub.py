@@ -212,6 +212,69 @@ class TestStubPluginBootstrap(unittest.TestCase):
         self.assertIn("too old", bar[0][1].lower())
 
 
+class TestDependencyInstaller(unittest.TestCase):
+    def setUp(self):
+        _install_qgis_stubs()
+        self.inst = importlib.import_module("helpers.dependency_installer")
+
+    def test_macos_uses_bundled_python_with_pythonhome(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macos = os.path.join(tmp, "QGIS.app", "Contents", "MacOS")
+            frameworks = os.path.join(tmp, "QGIS.app", "Contents", "Frameworks")
+            os.makedirs(macos)
+            os.makedirs(frameworks)
+            tag = f"{sys.version_info[0]}.{sys.version_info[1]}"
+            py = os.path.join(macos, f"python{tag}")
+            open(py, "w").close()
+            exe = os.path.join(macos, "QGIS")
+            with mock.patch.object(self.inst.sys, "platform", "darwin"), \
+                    mock.patch.object(self.inst.sys, "executable", exe):
+                python, env = self.inst.resolve_python()
+            self.assertEqual(python, py)
+            self.assertEqual(env, {"PYTHONHOME": frameworks})
+
+    def test_never_resolves_to_gui_binary(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "QGIS")
+            open(exe, "w").close()
+            with mock.patch.object(self.inst.sys, "platform", "linux"), \
+                    mock.patch.object(self.inst.sys, "executable", exe):
+                self.assertIsNone(self.inst.resolve_python())
+
+    def test_pip_args_target_and_packages(self):
+        args = self.inst.pip_args("/tmp/deps")
+        self.assertEqual(args[:3], ["-m", "pip", "install"])
+        self.assertEqual(args[args.index("--target") + 1], "/tmp/deps")
+        self.assertIn("snowflake-connector-python>=4.7.2", args)
+        self.assertIn("cryptography", args)
+        self.assertIn("pyopenssl", args)
+
+    def test_manual_command_unresolved_falls_back(self):
+        with mock.patch.object(self.inst, "resolve_python", return_value=None):
+            cmd = self.inst.manual_install_command()
+        self.assertTrue(cmd.startswith("python -m pip install"))
+
+    def test_add_private_deps_to_path(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.inst, "private_deps_dir", return_value=tmp):
+                self.inst.add_private_deps_to_path()
+                self.inst.add_private_deps_to_path()
+                self.assertEqual(sys.path.count(tmp), 1)
+                sys.path.remove(tmp)
+
+    def test_validate_python_rejects_failure(self):
+        self.assertFalse(self.inst.validate_python("/nonexistent/python", {}))
+        self.assertTrue(self.inst.validate_python(sys.executable, {}))
+
+
 class TestShowCortexToolsSetting(unittest.TestCase):
     def setUp(self):
         self.utils = _load_utils_without_qgis()

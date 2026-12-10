@@ -500,6 +500,18 @@ class TestCortexSqlHelpers(unittest.TestCase):
         self.assertEqual(extract_sql('"SELECT 1"'), "SELECT 1")
         self.assertEqual(extract_sql("'SELECT * FROM T'"), "SELECT * FROM T")
 
+    def test_extract_sql_keeps_escaped_quote_at_end_of_wrapped_answer(self):
+        from helpers.cortex import extract_sql
+
+        raw = (
+            '"SELECT COUNT(*) FROM \\"AIRPORT_SAN\\".\\"PUBLIC\\"'
+            '.\\"PROPERTIES_AIRPORT\\""'
+        )
+        self.assertEqual(
+            extract_sql(raw),
+            'SELECT COUNT(*) FROM "AIRPORT_SAN"."PUBLIC"."PROPERTIES_AIRPORT"',
+        )
+
     def test_extract_sql_unescapes_literal_newlines(self):
         from helpers.cortex import extract_sql
 
