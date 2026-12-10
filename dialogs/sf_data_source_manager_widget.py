@@ -7,7 +7,9 @@ from ..helpers.limits import (
 )
 from ..helpers.messages import (
     LargeDatasetChoice,
+    canvas_extent_available,
     get_large_dataset_choice,
+    large_spatial_dataset_dialog_text,
 )
 from ..helpers.utils import (
     get_auth_information,
@@ -185,18 +187,24 @@ class SFDataSourceManagerWidget(QgsAbstractDataSourceWidget, Ui_QgsDbSourceSelec
                 else:
                     choice = get_large_dataset_choice(
                         "SFConvertColumnToLayerTask Dataset is too large",
-                        (
-                            "The dataset is too large. Please consider using "
-                            '"Execute SQL" to limit the result set.\n\n'
-                            f'"Load sample" will load a random sample of {limit_size // 1000} '
-                            "thousand rows.\n"
-                            '"Load all rows" will load the full dataset '
-                            "(this may be slow and memory-intensive)."
+                        large_spatial_dataset_dialog_text(
+                            limit_size // 1000,
+                            canvas_extent_available(),
                         ),
                     )
                     if choice == LargeDatasetChoice.CANCEL:
                         return False
-                    load_all_rows = choice == LargeDatasetChoice.LOAD_ALL
+                    if choice == LargeDatasetChoice.EXTENT_MODE:
+                        extent_mode = True
+                    elif choice == LargeDatasetChoice.LOAD_ALL:
+                        load_all_rows = True
+                    elif choice in (
+                        LargeDatasetChoice.SAMPLE_EXTENT,
+                        LargeDatasetChoice.SAMPLE,
+                    ):
+                        # Limited layer; iterator samples inside the canvas
+                        # extent via ST_INTERSECTS + SAMPLE (#135).
+                        load_all_rows = False
 
             context_information["primary_key"] = prompt_and_get_primary_key(
                 context_information=context_information, data_type=data_type

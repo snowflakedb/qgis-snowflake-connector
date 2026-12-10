@@ -10,9 +10,9 @@ SFVectorDataProvider          (base, handles fields, URI parsing, capabilities)
   |     - extent via ST_XMIN/ST_YMIN/ST_XMAX/ST_YMAX envelope
   |
   +-- SFH3VectorDataProvider  (NUMBER / TEXT H3 columns)
-        - validates H3 via H3_IS_VALID_CELL
+        - validates H3 via H3_IS_VALID_CELL (once at load)
         - wkbType always Polygon
-        - extent via H3_CELL_TO_BOUNDARY lat/lon bounds
+        - extent via H3_CELL_TO_POINT centroids
 ```
 
 Factory: `SFVectorDataProvider.createProvider(uri, options, flags)` reads `_geo_column_type` from the parsed URI and returns the correct subclass. Empty / unknown `geo_column_type` keeps the base provider for attribute-only tables (#105).
@@ -60,31 +60,38 @@ Maps Snowflake types to QgsField via `mapping_snowflake_qgis_type`. Note: for H3
 
 ### Query Construction
 
-For GEOGRAPHY/GEOMETRY:
+For GEOGRAPHY/GEOMETRY the filters and any `SAMPLE`/`LIMIT` run on the raw rows; `ST_ASWKB` is projected on the outer query so it only evaluates the rows returned:
 ```sql
-SELECT {field_cols}, ST_ASWKB({geom}), {geom}, ROW_NUMBER()...
-FROM {table} WHERE ST_ASGEOJSON({geom}):type::string IN (...)
+SELECT {field_cols}, ST_ASWKB(sfgeomrawauto)
+FROM (
+  SELECT * FROM (
+    SELECT {field_cols}, {geom} AS sfgeomrawauto
+    FROM {table} WHERE ST_DIMENSION({geom}) = <0|1|2> [AND viewport / subset filters]
+  ) SAMPLE (N ROWS)   -- or LIMIT N, only for limited / map-extent layers
+)
 ```
+The layer type filter is `ST_DIMENSION` (shared with COUNT/extent via `_geometry_type_filter()`); GeometryCollections that pass it are skipped client side in `fetchFeature`.
 
 For H3 (NUMBER/TEXT):
 ```sql
-SELECT {field_cols}, {geom}, {geom}, ROW_NUMBER()...
-FROM {table} WHERE H3_IS_VALID_CELL({geom})
+SELECT {field_cols}, ST_ASWKB(H3_CELL_TO_BOUNDARY(sfgeomrawauto)), sfgeomrawauto|H3_INT_TO_STRING(sfgeomrawauto)
+FROM (SELECT {field_cols}, {geom} AS sfgeomrawauto FROM {table} WHERE {geom} IS NOT NULL)   -- after load-time H3_IS_VALID_CELL probe
 ```
 
 `index_geom_column = len(field_columns)` points to the first geometry column in the result.
+
+Map-extent H3 filters prefer ``H3_COVERAGE`` / ``H3_COVERAGE_STRINGS`` +
+``ARRAY_CONTAINS`` when the viewport is small enough for the cached resolution;
+otherwise they fall back to ``ST_INTERSECTS(H3_CELL_TO_BOUNDARY(...), ...)``.
+Extent uses ``H3_CELL_TO_POINT`` centroids (not four boundary aggregates).
 
 ### Geometry Conversion
 
 For GEOGRAPHY/GEOMETRY: `geometry.fromWkb(result[index_geom_column])`
 
-For H3:
-```python
-cell = result[index_geom_column]
-converted_cell = __try_to_convert_hex_to_int(cell)  # handles hex TEXT -> int
-coords = h3.cell_to_boundary(converted_cell)
-geometry = QgsGeometry.fromPolygonXY([[QgsPointXY(lon, lat) for lat, lon in coords]])
-```
+For H3: Snowflake returns boundary WKB via ``ST_ASWKB(H3_CELL_TO_BOUNDARY(col))``.
+The provider uses the same ``geometry.fromWkb(...)`` path — there is **no**
+Python ``h3`` package and no local ``h3.cell_to_boundary``.
 
 ### Attribute Setting
 
@@ -117,7 +124,7 @@ When a layer is loaded from the browser, the user is prompted to select a primar
 3. If duplicates exist, show a warning dialog letting the user choose to proceed or skip
 4. H3 layers (data_type `"H3GEO"` or `"H3"`) skip PK selection entirely
 
-Without a valid PK, the provider falls back to `ROW_NUMBER() OVER (ORDER BY 1)` for feature IDs.
+Feature IDs are the 0-based fetch order, so no synthetic row number is selected when there is no valid PK (editing is unavailable without one).
 
 ## Capabilities
 
@@ -129,3 +136,7 @@ H3 and custom SQL layers are read-only. Editing (AddFeatures, ChangeGeometries, 
 ## reloadData()
 
 Resets: `_features=[]`, `_features_loaded=False`, `_feature_count=None`, `_extent=None`, `_fields=None`, then calls `connect_database()` for fresh connection. Called on refresh and project reopen.
+
+## Feature ids and edits
+
+Feature ids are positions in the provider's fid-indexed cache (`_features`); `changeGeometryValues`, `changeAttributeValues` and `deleteFeatures` resolve a fid to the primary key through it. To keep one numbering, on an edit-capable layer (`ChangeAttributeValues` capability: primary key, not row-capped, not map-extent) a filtered request (filter rect, expression, subset of attributes, no geometry) first loads the full cache and is then served from it (`_should_preload_feature_cache` in `sf_feature_iterator.py`). A filtered SQL query would otherwise number its rows 0..n and a selection made from it would hit the wrong row on edit. `addFeatures` stamps inserted features with their position in the reloaded cache (`_stamp_inserted_feature_ids`), never with the primary key value. `_unwrap_value` converts `QDate`/`QDateTime`/`QTime` to Python `date`/`datetime`/`time` before binding. Geometry edits convert the bound WKT with `TO_GEOGRAPHY(TO_VARCHAR(v.g))` / `TO_GEOMETRY(TO_VARCHAR(v.g))`.

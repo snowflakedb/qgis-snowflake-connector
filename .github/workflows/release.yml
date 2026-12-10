@@ -76,3 +76,21 @@ jobs:
             After upgrading an existing install, fully restart QGIS so the vector provider reloads.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Optional: upload the stable ZIP to plugins.qgis.org when enabled.
+      # Manual upload remains the default until credentials and the repo variable
+      # UPLOAD_TO_PLUGIN_REPO=true are set. Secrets: OSGEO_USERNAME, OSGEO_PASSWORD.
+      - name: Upload to plugins.qgis.org
+        if: ${{ vars.UPLOAD_TO_PLUGIN_REPO == 'true' }}
+        env:
+          OSGEO_USERNAME: ${{ secrets.OSGEO_USERNAME }}
+          OSGEO_PASSWORD: ${{ secrets.OSGEO_PASSWORD }}
+        run: |
+          if [ -z "${OSGEO_USERNAME}" ] || [ -z "${OSGEO_PASSWORD}" ]; then
+            echo "OSGEO_USERNAME / OSGEO_PASSWORD not configured; skipping plugins.qgis.org upload."
+            exit 0
+          fi
+          python plugin_upload.py \
+            -u "$OSGEO_USERNAME" \
+            -w "$OSGEO_PASSWORD" \
+            dist/qgis-snowflake-connector.zip

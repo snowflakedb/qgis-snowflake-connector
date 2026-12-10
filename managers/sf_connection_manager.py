@@ -495,6 +495,36 @@ class SFConnectionManager:
         self._wire_close_to_unregister(cursor, tid)
         return cursor
 
+    def execute_many_with_params(
+        self,
+        connection_name: str,
+        query: str,
+        params_seq: typing.Sequence[typing.Sequence],
+        context_information: Dict[str, typing.Union[str, None]] = None,
+        op_tag: Optional[str] = None,
+    ) -> snowflake.connector.cursor.SnowflakeCursor:
+        """Run one parameterized statement for many parameter rows.
+
+        Same session handling as ``execute_query_with_params``, but uses
+        ``cursor.executemany`` so the connector sends an ``INSERT ... VALUES``
+        with many rows as a single batched statement instead of one round trip
+        per row.
+        """
+        cursor = self.create_cursor(connection_name)
+        schema_name = None
+        if context_information is not None:
+            schema_name = context_information.get("schema_name")
+        tid = self._register_cursor(cursor)
+        try:
+            self._apply_schema_if_changed(cursor, connection_name, schema_name)
+            self._apply_query_tag_if_changed(cursor, connection_name, op_tag)
+            cursor.executemany(query, params_seq)
+        except Exception as e:
+            self._unregister_cursor(tid, cursor)
+            raise e
+        self._wire_close_to_unregister(cursor, tid)
+        return cursor
+
     def reconnect(self, connection_name: str) -> None:
         """
         Reconnects to the specified Snowflake connection.

@@ -18,7 +18,7 @@ from qgis.core import (
     QgsWkbTypes,
     QgsGeometry,
 )
-from qgis.PyQt.QtCore import QMetaType, QVariant
+from qgis.PyQt.QtCore import QDate, QDateTime, QMetaType, QTime, QVariant
 
 from .sf_feature_iterator import SFFeatureIterator
 
@@ -31,10 +31,10 @@ from ..helpers.data_base import (
     get_cheap_row_count,
     get_declared_primary_key,
     get_next_primary_key_value,
-    insert_table_feature,
+    insert_table_features,
     limit_size_for_type,
     update_table_attributes,
-    update_table_feature,
+    update_table_geometries,
 )
 
 from .sf_feature_source import SFFeatureSource
@@ -43,6 +43,7 @@ from ..helpers.utils import (
     get_authentification_information,
     get_or_create_connection_authcfg,
     get_qsettings,
+    set_uri_filter,
 )
 from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
@@ -59,6 +60,7 @@ from ..helpers.mappings import (
     SNOWFLAKE_METADATA_TYPE_CODE_DICT,
     create_qgs_field,
     map_numeric_type,
+    mapping_geometry_type_to_dimension,
     mapping_multi_single_to_geometry_type,
     mapping_snowflake_qgis_geometry,
 )
@@ -81,9 +83,20 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._wkb_type = None
         self._extent = None
         self._column_geom = None
+        # Default so createProvider() can inspect an invalid provider whose URI
+        # failed to parse (the early return below skips parse_uri's assignment).
+        self._geo_column_type = None
         self._fields = None
         self._feature_count = None
+        # (field index, "MIN"/"MAX") -> value computed in Snowflake; cleared by
+        # reloadData().
+        self._minmax_cache = {}
         self.filter_where_clause = None
+        # Original QGIS expression for the layer definition query (#138). The
+        # compiled Snowflake predicate lives in filter_where_clause; only the
+        # expression text is persisted in the URI so project reopen can
+        # recompile it safely.
+        self._subset_expression_raw = None
         self._load_all_rows = False
         self._extent_mode = False
         # Last map-extent fetch cache: same render rectangle + filter reuses
@@ -107,7 +120,9 @@ class SFVectorDataProvider(QgsVectorDataProvider):
                 self._load_all_rows,
                 self._single_geom_layer,
                 self._extent_mode,
+                subset_filter,
             ) = parse_uri(uri)
+            self._subset_expression_raw = subset_filter or None
 
         except Exception as e:
             message = f"URI parse error: {e}"
@@ -232,6 +247,12 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._provider_options = providerOptions
         self._flags = flags
         self._is_valid = True
+        # Apply a URI-persisted definition query after fields are available so
+        # project reopen restores the filter (#138).
+        if self._subset_expression_raw:
+            self._apply_subset_expression(
+                self._subset_expression_raw, update_feature_count=False
+            )
 
     @classmethod
     def providerKey(cls) -> str:
@@ -564,7 +585,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         "connection_name", "authcfg", "sql_query", "sql", "schema_name",
         "table_name", "srid", "geom_column", "geometry_type",
         "geo_column_type", "primary_key", "load_all_rows",
-        "single_geom_layer", "extent_mode",
+        "single_geom_layer", "extent_mode", "filter",
     )
 
     @classmethod
@@ -651,10 +672,11 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         column_name = self.fields().field(fieldIndex).name()
         results = set()
         quoted_col = quote_identifier(column_name)
-        query = (
-            f"SELECT DISTINCT {quoted_col} FROM {self._from_clause} "  # nosec B608 - identifier escaped via quote_identifier; from_clause is pre-quoted
-            f"ORDER BY {quoted_col}"
-        )
+        query = f"SELECT DISTINCT {quoted_col} FROM {self._from_clause}"  # nosec B608 - identifier escaped via quote_identifier; from_clause is pre-quoted
+        where_parts = self._aggregate_where_parts()
+        if where_parts:
+            query += " WHERE " + " AND ".join(f"({part})" for part in where_parts)  # nosec B608 - parts are compiler-validated / built from quoted identifiers
+        query += f" ORDER BY {quoted_col}"
         if limit >= 0:
             query += f" LIMIT {limit}"  # nosec B608 - limit is an int
 
@@ -676,21 +698,132 @@ class SFVectorDataProvider(QgsVectorDataProvider):
 
         return results
 
+    # Field types whose MIN/MAX Snowflake can compute and QGIS can consume.
+    _MINMAX_FIELD_TYPES = (
+        QMetaType.Type.Int,
+        QMetaType.Type.LongLong,
+        QMetaType.Type.Double,
+        QMetaType.Type.QString,
+        QMetaType.Type.QDate,
+        QMetaType.Type.QTime,
+        QMetaType.Type.QDateTime,
+    )
+    _MINMAX_UNSUPPORTED_TYPE_NAMES = (
+        "VARIANT", "OBJECT", "ARRAY", "BINARY", "GEOGRAPHY", "GEOMETRY",
+    )
+
+    def _aggregate_where_parts(self) -> list:
+        """Row filters MIN/MAX must share with the layer's feature fetch."""
+        compiled_subset = self.compiledSubsetString()
+        return [compiled_subset] if compiled_subset else []
+
+    @staticmethod
+    def _aggregate_to_qt(value, field_type):
+        """Convert a MIN/MAX result with the same rules as the feature iterator
+        (Decimal -> float, date/time values -> Qt types)."""
+        if value is None:
+            return None
+        if field_type == QMetaType.Type.QDate:
+            return QDate(value)
+        if field_type == QMetaType.Type.QTime:
+            return QTime(value)
+        if field_type == QMetaType.Type.QDateTime:
+            return QDateTime(value)
+        if field_type == QMetaType.Type.Double:
+            return float(value)
+        if field_type in (QMetaType.Type.Int, QMetaType.Type.LongLong):
+            return int(value) if value == int(value) else float(value)
+        return value
+
+    def _aggregate_value(self, index: int, function: str, fallback):
+        """MIN/MAX of one column computed in Snowflake (cached until
+        reloadData()); ``fallback`` is the default full-scan implementation,
+        used for columns Snowflake cannot aggregate."""
+        fields = self.fields()
+        if index < 0 or index >= fields.count():
+            return fallback(index)
+        field = fields.field(index)
+        if (
+            not self._is_valid
+            or field.type() not in self._MINMAX_FIELD_TYPES
+            or field.typeName().upper() in self._MINMAX_UNSUPPORTED_TYPE_NAMES
+        ):
+            return fallback(index)
+        cache_key = (index, function)
+        if cache_key in self._minmax_cache:
+            return self._minmax_cache[cache_key]
+
+        query = (
+            f"SELECT {function}({quote_identifier(field.name())}) "  # nosec B608 - function is a fixed MIN/MAX literal; identifier escaped; from_clause pre-quoted
+            f"FROM {self._from_clause}"
+        )
+        where_parts = self._aggregate_where_parts()
+        if where_parts:
+            query += " WHERE " + " AND ".join(f"({part})" for part in where_parts)  # nosec B608 - parts are compiler-validated / built from quoted identifiers
+
+        cur = None
+        try:
+            cur = self.connection_manager.execute_query(
+                connection_name=self._connection_name,
+                query=query,
+                context_information=self._context_information,
+                op_tag=build_op_tag(
+                    function.lower(),
+                    connection_name=self._connection_name,
+                    schema=self._schema_name,
+                    table=self._table_name,
+                ),
+            )
+            row = cur.fetchone()
+            result = self._aggregate_to_qt(
+                row[0] if row else None, field.type()
+            )
+        except Exception as e:
+            QgsMessageLog.logMessage(
+                f"{function} pushdown failed, scanning features instead: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+            return fallback(index)
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # nosec B110 - best-effort cursor close
+                    pass
+        self._minmax_cache[cache_key] = result
+        return result
+
+    def minimumValue(self, index: int):
+        return self._aggregate_value(index, "MIN", super().minimumValue)
+
+    def maximumValue(self, index: int):
+        return self._aggregate_value(index, "MAX", super().maximumValue)
+
     def getFeatures(self, request=QgsFeatureRequest()) -> QgsFeature:
         """Return next feature"""
         return QgsFeatureIterator(SFFeatureIterator(SFFeatureSource(self), request))
 
     def subsetString(self) -> str:
+        """Return the user-facing definition query (QGIS expression).
+
+        The compiled Snowflake predicate used in SQL lives in
+        ``filter_where_clause``. QGIS persists filters via ``dataSourceUri()``,
+        which embeds the expression as a percent-encoded ``filter=`` token.
+        """
+        return self._subset_expression_raw or ""
+
+    def compiledSubsetString(self) -> typing.Optional[str]:
+        """Return the compiler-validated Snowflake WHERE predicate, if any."""
         return self.filter_where_clause
 
-    def setSubsetString(
-        self, subsetstring: str, updateFeatureCount: bool = True
+    def _apply_subset_expression(
+        self, subsetstring: str, update_feature_count: bool = True
     ) -> bool:
+        """Compile ``subsetstring`` and sync URI / in-memory filter state."""
         if subsetstring:
-            # The subset string is persisted verbatim in project files, so it
-            # is compiled through the whitelist expression compiler rather than
-            # trusted as raw SQL. Only a fully-compiled, quoted predicate is
-            # stored; anything else is refused.
+            # Project files and Query Builder text are attacker-influenceable,
+            # so only a fully-compiled, quoted predicate is kept for SQL.
             compiled = compile_expression_to_sql(subsetstring, self.fields())
             if not compiled:
                 QgsMessageLog.logMessage(
@@ -699,19 +832,30 @@ class SFVectorDataProvider(QgsVectorDataProvider):
                     "Snowflake Plugin",
                     Qgis.MessageLevel.Warning,
                 )
+                self._subset_expression_raw = None
+                self.filter_where_clause = None
+                self._uri = set_uri_filter(self._uri, None)
                 return False
+            self._subset_expression_raw = subsetstring
             self.filter_where_clause = compiled
-
-        if not subsetstring:
+            self._uri = set_uri_filter(self._uri, subsetstring)
+        else:
+            self._subset_expression_raw = None
             self.filter_where_clause = None
+            self._uri = set_uri_filter(self._uri, None)
 
-        if updateFeatureCount:
-            # We set this variable to None to trigger featuresCount()
-            # reloadData() is a private method, so we have to use it to force the featureCount() refresh.
+        if update_feature_count:
             self._feature_count = None
             self.reloadData()
 
         return True
+
+    def setSubsetString(
+        self, subsetstring: str, updateFeatureCount: bool = True
+    ) -> bool:
+        return self._apply_subset_expression(
+            subsetstring or "", update_feature_count=updateFeatureCount
+        )
 
     def supportsSubsetString(self) -> bool:
         return True
@@ -739,6 +883,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._extent = None
         self._extent_cache_key = None
         self._extent_cache_features = []
+        self._minmax_cache = {}
         self.connect_database()
         # Notify QGIS so the layer-level feature cache (QgsVectorLayerCache)
         # and the attribute table model refresh without requiring the user
@@ -774,19 +919,24 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         if isinstance(geometry_map, dict) and geometry_map:
             self._ensure_features_loaded()
             all_ok = True
+            rows = []
             for f_key, geometry in geometry_map.items():
                 geometry: QgsGeometry
                 if f_key < 0 or f_key >= len(self._features):
                     all_ok = False
                     continue
                 feature: QgsFeature = self._features[f_key]
+                rows.append(
+                    (geometry.asWkt(), feature.attribute(self.primary_key()))
+                )
+            if rows:
                 context = copy.deepcopy(self._context_information)
-                context["geometry_wkt"] = geometry.asWkt()
                 context["column_geom"] = self._column_geom
-                context["primary_key_value"] = feature.attribute(self.primary_key())
                 context["primary_key_name"] = self.primary_key()
                 context["table_name"] = self._table_name
-                if not update_table_feature(context):
+                if not update_table_geometries(
+                    context, rows, self._geo_column_type, self._srid
+                ):
                     all_ok = False
             self.reloadData()
             return all_ok
@@ -794,9 +944,16 @@ class SFVectorDataProvider(QgsVectorDataProvider):
 
     @staticmethod
     def _unwrap_value(val):
-        """Convert QVariant / NULL sentinel to plain Python type for Snowflake."""
+        """Convert QVariant / NULL sentinel / Qt date types to plain Python
+        values the Snowflake connector can bind."""
         if isinstance(val, QVariant):
-            return None if val.isNull() else val.value()
+            val = None if val.isNull() else val.value()
+        if isinstance(val, QDateTime):
+            return val.toPyDateTime() if val.isValid() else None
+        if isinstance(val, QDate):
+            return val.toPyDate() if val.isValid() else None
+        if isinstance(val, QTime):
+            return val.toPyTime() if val.isValid() else None
         return val
 
     def changeAttributeValues(self, attr_map: typing.Dict[int, typing.Dict[int, typing.Any]]) -> bool:
@@ -807,23 +964,30 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             all_ok = True
             fields = self.fields()
             pk_name = self.primary_key()
+            # Features that edit the same set of columns share one UPDATE.
+            groups: typing.Dict[tuple, list] = {}
             for fid, field_map in attr_map.items():
                 if fid < 0 or fid >= len(self._features):
                     all_ok = False
                     continue
                 feature: QgsFeature = self._features[fid]
-                set_clauses = []
-                values = []
-                for field_idx, new_value in field_map.items():
-                    col_name = fields.field(field_idx).name()
-                    set_clauses.append(f"{quote_identifier(col_name)} = %s")
-                    values.append(self._unwrap_value(new_value))
+                field_indexes = tuple(sorted(field_map))
                 pk_value = self._unwrap_value(feature.attribute(pk_name))
-                values.append(pk_value)
+                groups.setdefault(field_indexes, []).append(
+                    (pk_value,)
+                    + tuple(
+                        self._unwrap_value(field_map[idx]) for idx in field_indexes
+                    )
+                )
+            for field_indexes, rows in groups.items():
                 context = copy.deepcopy(self._context_information)
                 context["primary_key_name"] = pk_name
                 context["table_name"] = self._table_name
-                err = update_table_attributes(context, set_clauses, tuple(values))
+                err = update_table_attributes(
+                    context,
+                    [fields.field(idx).name() for idx in field_indexes],
+                    rows,
+                )
                 if err:
                     self.pushError(err)
                     all_ok = False
@@ -839,35 +1003,58 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             return False, []
         try:
             fields = self.fields()
-            all_ok = True
-            for feat in flist:
-                col_names = [self._column_geom]
-                values = [feat.geometry().asWkt() if feat.hasGeometry() else None]
-                for i in range(fields.count()):
-                    col_names.append(fields.field(i).name())
-                    values.append(self._unwrap_value(feat.attribute(i)))
-                context = copy.deepcopy(self._context_information)
-                context["table_name"] = self._table_name
-                err = insert_table_feature(context, col_names, tuple(values))
-                if err:
-                    self.pushError(err)
-                    all_ok = False
-                else:
-                    # Stamp the inserted feature with the PK value as its fid so
-                    # QGIS' edit buffer / attribute table correlates it with the
-                    # row that lands in Snowflake after reloadData().
-                    if self._primary_key:
-                        pk_val = self._unwrap_value(feat.attribute(self._primary_key))
-                        if pk_val is not None:
-                            try:
-                                feat.setId(int(pk_val))
-                            except (ValueError, TypeError):
-                                pass
+            col_names = [self._column_geom] + [
+                fields.field(i).name() for i in range(fields.count())
+            ]
+            rows = [
+                (feat.geometry().asWkt() if feat.hasGeometry() else None,)
+                + tuple(
+                    self._unwrap_value(feat.attribute(i))
+                    for i in range(fields.count())
+                )
+                for feat in flist
+            ]
+            context = copy.deepcopy(self._context_information)
+            context["table_name"] = self._table_name
+            err = insert_table_features(context, col_names, rows)
+            all_ok = not err
+            if err:
+                self.pushError(err)
             self.reloadData()
+            if not err:
+                self._stamp_inserted_feature_ids(flist)
             return all_ok, flist
         except Exception as e:
             self.pushError(f"addFeatures: {e}")
             return False, []
+
+    def _stamp_inserted_feature_ids(self, flist: typing.List[QgsFeature]) -> None:
+        """Give inserted features the same fid the reloaded cache assigns them.
+
+        Feature ids are positions in the fid-indexed cache (self._features), the
+        same numbering every edit method uses. Stamping the primary key value
+        instead would alias an unrelated row whenever pk != position.
+        """
+        pk_name = self._primary_key
+        if not pk_name:
+            return
+        try:
+            self._ensure_features_loaded()
+            fid_by_pk = {}
+            for cached in self._features:
+                fid_by_pk.setdefault(
+                    self._unwrap_value(cached.attribute(pk_name)), cached.id()
+                )
+            for feat in flist:
+                pk_val = self._unwrap_value(feat.attribute(pk_name))
+                if pk_val is not None and pk_val in fid_by_pk:
+                    feat.setId(fid_by_pk[pk_val])
+        except Exception as e:
+            QgsMessageLog.logMessage(
+                f"Could not map inserted features to feature ids: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
 
     def deleteFeatures(self, fids: typing.List[int]) -> bool:
         if not fids:
@@ -986,13 +1173,14 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             return self._feature_count
 
         cheap = get_cheap_row_count(self._context_information)
-        if cheap is not None and not self.subsetString():
+        if cheap is not None and not self.compiledSubsetString():
             self._feature_count = cheap
             return self._feature_count
 
         where_clause = ""
-        if self.subsetString():
-            where_clause = f" WHERE {self.subsetString()}"  # nosec B608 - subsetString is compiler-validated
+        compiled_subset = self.compiledSubsetString()
+        if compiled_subset:
+            where_clause = f" WHERE {compiled_subset}"  # nosec B608 - compiledSubsetString is compiler-validated
         query = f"SELECT COUNT(*) FROM {self._from_clause}{where_clause}"  # nosec B608 - from_clause pre-quoted
         cur = self.connection_manager.execute_query(
             connection_name=self._connection_name,
@@ -1083,12 +1271,29 @@ class SFGeoVectorDataProvider(SFVectorDataProvider):
         qgeom = quote_identifier(self._column_geom)
         if not (self._geometry_type or "").strip():
             return f"{qgeom} IS NOT NULL"
+        dimension = mapping_geometry_type_to_dimension.get(self._geometry_type)
+        if dimension is not None:
+            # Cheap per-row check (no GeoJSON parse). GeometryCollections of
+            # the same dimension also pass; the feature iterator drops them.
+            return f"ST_DIMENSION({qgeom}) = {dimension}"  # nosec B608 - identifier escaped via quote_identifier; dimension is an int from a fixed mapping
         types = [self._geometry_type]
         mapped = mapping_multi_single_to_geometry_type.get(self._geometry_type)
         if mapped:
             types.append(mapped)
         in_list = ", ".join(quote_literal(t) for t in types)
         return f"ST_ASGEOJSON({qgeom}):type::string IN ({in_list})"  # nosec B608 - identifier escaped via quote_identifier; types escaped via quote_literal
+
+    def _aggregate_where_parts(self) -> list:
+        """Restrict MIN/MAX to the rows this layer shows (its geometry type)."""
+        parts = []
+        if self._column_geom:
+            if getattr(self, "_single_geom_layer", False) or not (
+                self._geometry_type or ""
+            ).strip():
+                parts.append(f"{quote_identifier(self._column_geom)} IS NOT NULL")
+            else:
+                parts.append(self._geometry_type_filter())
+        return parts + super()._aggregate_where_parts()
 
     def featureCount(self) -> int:
         """returns the number of entities in the table"""
@@ -1109,7 +1314,7 @@ class SFGeoVectorDataProvider(SFVectorDataProvider):
                     # must match. For a single-geometry-family layer every
                     # non-null row is that one type, so a cheap "geom IS NOT
                     # NULL" is an exact equivalent that avoids the per-row
-                    # ST_ASGEOJSON parse the type predicate would cost.
+                    # ST_DIMENSION check the type predicate would cost.
                     where_parts = []
                     if getattr(self, "_single_geom_layer", False) or not (
                         self._geometry_type or ""
@@ -1119,8 +1324,9 @@ class SFGeoVectorDataProvider(SFVectorDataProvider):
                         )
                     else:
                         where_parts.append(self._geometry_type_filter())
-                    if self.subsetString():
-                        where_parts.append(self.subsetString())  # nosec B608 - subsetString is compiler-validated & quoted in setSubsetString
+                    compiled_subset = self.compiledSubsetString()
+                    if compiled_subset:
+                        where_parts.append(compiled_subset)  # nosec B608 - compiledSubsetString is compiler-validated & quoted in setSubsetString
                     query = f"SELECT COUNT(*) FROM {self._from_clause}"  # nosec B608 - from_clause pre-quoted; geometry-type filter escaped in _geometry_type_filter
                     if where_parts:
                         query += " WHERE " + " AND ".join(where_parts)
@@ -1193,6 +1399,8 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
         flags=QgsDataProvider.ReadFlags(),
     ):
         super().__init__(uri, providerOptions, flags)
+        self._h3_trusted = False
+        self._h3_resolution = None
         qgeom = quote_identifier(self._column_geom)
         query = f'SELECT H3_IS_VALID_CELL({qgeom}) FROM {self._from_clause} WHERE {qgeom} IS NOT NULL LIMIT 1'  # nosec B608 - identifier escaped via quote_identifier; from_clause pre-quoted
 
@@ -1218,6 +1426,54 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
             except Exception:  # nosec B110 - best-effort cursor close after H3 probe
                 pass
 
+        # Once the column validates, trust subsequent fetches to skip the
+        # per-row H3_IS_VALID_CELL gate and cache resolution for coverage filters.
+        if self._is_valid:
+            self._h3_trusted = True
+            res_query = (
+                f"SELECT H3_GET_RESOLUTION({qgeom}) FROM {self._from_clause} "  # nosec B608 - identifier escaped; from_clause pre-quoted
+                f"WHERE {qgeom} IS NOT NULL LIMIT 1"
+            )
+            res_cur = None
+            try:
+                res_cur = self.connection_manager.execute_query(
+                    connection_name=self._connection_name,
+                    query=res_query,
+                    context_information=self._context_information,
+                    op_tag=build_op_tag(
+                        "h3_resolution",
+                        connection_name=self._connection_name,
+                        schema=self._schema_name,
+                        table=self._table_name,
+                    ),
+                )
+                res_row = res_cur.fetchone() if res_cur is not None else None
+                if res_row and res_row[0] is not None:
+                    self._h3_resolution = int(res_row[0])
+            except Exception as e:
+                QgsMessageLog.logMessage(
+                    f"Could not resolve H3 resolution for coverage filters: {e}",
+                    "Snowflake Plugin",
+                    Qgis.MessageLevel.Info,
+                )
+            finally:
+                if res_cur is not None:
+                    try:
+                        res_cur.close()
+                    except Exception:  # nosec B110 - best-effort cursor close
+                        pass
+
+    def _h3_where_clause(self) -> str:
+        """Non-null (trusted) or H3_IS_VALID_CELL predicate for H3 columns."""
+        qgeom = quote_identifier(self._column_geom)
+        if getattr(self, "_h3_trusted", False):
+            return f"{qgeom} IS NOT NULL"
+        return f"H3_IS_VALID_CELL({qgeom})"
+
+    def _aggregate_where_parts(self) -> list:
+        """Restrict MIN/MAX to valid H3 cells, as the feature fetch does."""
+        return [self._h3_where_clause()] + super()._aggregate_where_parts()
+
     def featureCount(self) -> int:
         """returns the number of entities in the table"""
         if self._feature_count is None:
@@ -1233,9 +1489,10 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
                     return self._feature_count
 
                 query = f"SELECT COUNT(*) FROM {self._from_clause}"  # nosec B608 - from_clause pre-quoted
-                query += f' WHERE H3_IS_VALID_CELL({quote_identifier(self._column_geom)})'  # nosec B608 - identifier escaped via quote_identifier
-                if self.subsetString():
-                    query += f" AND {self.subsetString()}"  # nosec B608 - subsetString is compiler-validated & quoted in setSubsetString
+                query += f" WHERE {self._h3_where_clause()}"  # nosec B608 - identifier escaped in _h3_where_clause
+                compiled_subset = self.compiledSubsetString()
+                if compiled_subset:
+                    query += f" AND {compiled_subset}"  # nosec B608 - compiledSubsetString is compiler-validated & quoted in setSubsetString
 
                 cur = self.connection_manager.execute_query(
                     connection_name=self._connection_name,
@@ -1255,19 +1512,20 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
         return self._feature_count
 
     def extent(self) -> QgsRectangle:
-        """Calculates the extent of the bend and returns a QgsRectangle"""
+        """Calculates the extent from H3 cell centroids (cheaper than boundaries)."""
         if self._extent is None:
             if not self._is_valid or not self._column_geom:
                 self._extent = QgsRectangle()
             else:
                 qgeom = quote_identifier(self._column_geom)
+                # H3_CELL_TO_POINT avoids building full boundary polygons four times.
                 query = (
-                    f'SELECT MIN(ST_XMIN(H3_CELL_TO_BOUNDARY({qgeom}))), '  # nosec B608 - identifier escaped via quote_identifier; from_clause pre-quoted
-                    f'MIN(ST_YMIN(H3_CELL_TO_BOUNDARY({qgeom}))), '
-                    f'MAX(ST_XMAX(H3_CELL_TO_BOUNDARY({qgeom}))), '
-                    f'MAX(ST_YMAX(H3_CELL_TO_BOUNDARY({qgeom}))) '
+                    f"SELECT MIN(ST_X(H3_CELL_TO_POINT({qgeom}))), "  # nosec B608 - identifier escaped; from_clause pre-quoted
+                    f"MIN(ST_Y(H3_CELL_TO_POINT({qgeom}))), "
+                    f"MAX(ST_X(H3_CELL_TO_POINT({qgeom}))), "
+                    f"MAX(ST_Y(H3_CELL_TO_POINT({qgeom}))) "
                     f"FROM {self._from_clause} "
-                    f'WHERE H3_IS_VALID_CELL({qgeom})'
+                    f"WHERE {self._h3_where_clause()}"
                 )
 
                 cur = self.connection_manager.execute_query(

@@ -161,7 +161,51 @@ class _FakeInOperator:
         return self._is_not
 
 
+_FAKE_FUNCTION_INDEX = {
+    "make_datetime": 85, "make_date": 84, "to_datetime": 35, "to_date": 36,
+    "now": 90,
+}
+
+
+class _FakeFunctionNode:
+    """Duck-types QgsExpressionNodeFunction (fnIndex + args)."""
+
+    def __init__(self, name, args):
+        self._index = _FAKE_FUNCTION_INDEX[name]
+        self._args = _FakeNodeList(args)
+
+    def fnIndex(self):
+        return self._index
+
+    def args(self):
+        return self._args
+
+
+class _FakeBetween:
+    """Duck-types QgsExpressionNodeBetweenOperator."""
+
+    def __init__(self, node, low, high, negate=False):
+        self._node, self._low, self._high = node, low, high
+        self._negate = negate
+
+    def node(self):
+        return self._node
+
+    def lowerBound(self):
+        return self._low
+
+    def higherBound(self):
+        return self._high
+
+    def negate(self):
+        return self._negate
+
+
 class _FakeExpression:
+    @staticmethod
+    def functionIndex(name):
+        return _FAKE_FUNCTION_INDEX.get(name, -1)
+
     def __init__(self, text):
         self._text = text
 
@@ -227,8 +271,10 @@ def _load_expression_compiler(testcase):
     qgis = types.ModuleType("qgis")
     core = types.ModuleType("qgis.core")
     core.QgsExpression = _FakeExpression
+    core.QgsExpressionNodeBetweenOperator = _FakeBetween
     core.QgsExpressionNodeBinaryOperator = _FakeBinaryOperator
     core.QgsExpressionNodeColumnRef = _FakeColumnRef
+    core.QgsExpressionNodeFunction = _FakeFunctionNode
     core.QgsExpressionNodeInOperator = _FakeInOperator
     core.QgsExpressionNodeLiteral = _FakeLiteral
     core.QgsExpressionNodeUnaryOperator = _FakeUnaryOperator
@@ -368,6 +414,103 @@ class TestExpressionCompilerCompilation(unittest.TestCase):
     def test_in_with_uncompilable_member_returns_none(self):
         node = _FakeInOperator(
             _FakeColumnRef("ID"), [_FakeLiteral(1), _FakeUnsupportedNode()]
+        )
+        self.assertIsNone(self._compile(node))
+
+    def _temporal_filter_node(self, col="ts"):
+        """Mirrors the AST of QgsVectorLayerTemporalProperties.createFilterString:
+        ("ts" >= make_datetime(...) AND "ts" <= make_datetime(...)) OR "ts" IS NULL
+        """
+        B = _FakeBinaryOperator
+
+        def mk(*vals):
+            return _FakeFunctionNode(
+                "make_datetime", [_FakeLiteral(v) for v in vals]
+            )
+
+        window = B(
+            B.boAnd,
+            B(B.boGE, _FakeColumnRef(col), mk(2020, 1, 1, 0, 0, 0.25)),
+            B(B.boLE, _FakeColumnRef(col), mk(2020, 1, 2, 3, 4, 5)),
+        )
+        return B(
+            B.boOr, window,
+            B(B.boIs, _FakeColumnRef(col), _FakeLiteral(None)),
+        )
+
+    def test_temporal_filter_string_shape_compiles(self):
+        fields = _FakeFields(["ts"])
+        compiled = self.mod._compile_node(self._temporal_filter_node(), fields)
+        self.assertEqual(
+            compiled,
+            "(((ts >= TIMESTAMP_NTZ_FROM_PARTS(2020, 1, 1, 0, 0, 0, 250000000))"
+            " AND (ts <= TIMESTAMP_NTZ_FROM_PARTS(2020, 1, 2, 3, 4, 5, 0)))"
+            " OR (ts IS NULL))",
+        )
+
+    def test_make_date_compiles(self):
+        node = _FakeFunctionNode(
+            "make_date", [_FakeLiteral(2020), _FakeLiteral(2), _FakeLiteral(3)]
+        )
+        self.assertEqual(self._compile(node), "DATE_FROM_PARTS(2020, 2, 3)")
+
+    def test_to_datetime_and_to_date_literals_compile(self):
+        # QGIS pads the optional format/locale parameters with NULL literals.
+        pad = [_FakeLiteral(None), _FakeLiteral(None)]
+        dt = _FakeFunctionNode(
+            "to_datetime", [_FakeLiteral("2020-01-01 10:00:00")] + pad
+        )
+        self.assertEqual(
+            self._compile(dt), "'2020-01-01 10:00:00'::TIMESTAMP_NTZ"
+        )
+        d = _FakeFunctionNode("to_date", [_FakeLiteral("2020-01-05")] + pad)
+        self.assertEqual(self._compile(d), "'2020-01-05'::DATE")
+
+    def test_to_datetime_rejects_unparseable_tz_and_format(self):
+        pad = [_FakeLiteral(None), _FakeLiteral(None)]
+        for args in (
+            [_FakeLiteral("x'; DROP TABLE t;--")] + pad,
+            [_FakeLiteral("2020-01-01T10:00:00Z")] + pad,
+            [_FakeLiteral("2020-01-01"), _FakeLiteral("yyyy-MM-dd")],
+            [_FakeColumnRef("NAME")] + pad,
+        ):
+            self.assertIsNone(
+                self._compile(_FakeFunctionNode("to_datetime", args))
+            )
+
+    def test_temporal_functions_reject_non_literal_arguments(self):
+        node = _FakeFunctionNode(
+            "make_date",
+            [_FakeLiteral(2020), _FakeColumnRef("ID"), _FakeLiteral(1)],
+        )
+        self.assertIsNone(self._compile(node))
+        nested = _FakeFunctionNode(
+            "make_date",
+            [
+                _FakeFunctionNode("make_date", [_FakeLiteral(1)] * 3),
+                _FakeLiteral(1), _FakeLiteral(1),
+            ],
+        )
+        self.assertIsNone(self._compile(nested))
+        fractional = _FakeFunctionNode(
+            "make_date", [_FakeLiteral(2020), _FakeLiteral(1.5), _FakeLiteral(1)]
+        )
+        self.assertIsNone(self._compile(fractional))
+
+    def test_other_functions_still_refused(self):
+        self.assertIsNone(self._compile(_FakeFunctionNode("now", [])))
+
+    def test_between_compiles(self):
+        node = _FakeBetween(_FakeColumnRef("ID"), _FakeLiteral(1), _FakeLiteral(3))
+        self.assertEqual(self._compile(node), "(ID BETWEEN 1 AND 3)")
+        negated = _FakeBetween(
+            _FakeColumnRef("ID"), _FakeLiteral(1), _FakeLiteral(3), negate=True
+        )
+        self.assertEqual(self._compile(negated), "(ID NOT BETWEEN 1 AND 3)")
+
+    def test_between_with_uncompilable_bound_returns_none(self):
+        node = _FakeBetween(
+            _FakeColumnRef("ID"), _FakeLiteral(1), _FakeUnsupportedNode()
         )
         self.assertIsNone(self._compile(node))
 
@@ -764,13 +907,15 @@ class TestPhase2SQLInjectionCallSites(unittest.TestCase):
         self.assertNotIn("ILIKE '{self._geometry_type}'", content)
 
     def test_geometry_type_escaped_in_feature_iterator(self):
-        """SNOW-3712085: same URI-controlled value reused in the iterator's
-        inner WHERE IN (...) list must be escaped via quote_literal."""
+        """SNOW-3712085: the iterator must not interpolate the URI-controlled
+        geometry type itself; it delegates to the provider's escaped
+        _geometry_type_filter() (quote_literal / fixed ST_DIMENSION ints)."""
         content = (ROOT / "providers" / "sf_feature_iterator.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn("quote_literal(self._provider._geometry_type)", content)
+        self.assertIn("self._provider._geometry_type_filter()", content)
         self.assertNotIn("IN ('{self._provider._geometry_type}'", content)
+        self.assertNotIn("{self._provider._geometry_type}", content)
 
 
 class TestPhase3PredicateInjection(unittest.TestCase):
@@ -810,11 +955,15 @@ class TestPhase3PredicateInjection(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("compile_expression_to_sql(", content)
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("compile_expression_to_sql(subsetstring", body)
         self.assertNotIn("WHERE {subsetstring} LIMIT 0", body)
+        # setSubsetString delegates to the compiler path.
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_import_where_clause_is_guarded(self):
         """SNOW-3712086: the free-text WHERE clause must be validated before it
@@ -825,11 +974,14 @@ class TestPhase3PredicateInjection(unittest.TestCase):
         self.assertIn("predicate_has_statement_breakers", content)
         self.assertIn("QgsProcessingException", content)
         guard_idx = content.index("predicate_has_statement_breakers(where)")
-        append_idx = content.index('sql += f" WHERE {where}"')
+        append_idx = content.index('conditions.append(f"({where})")')
         self.assertLess(
             guard_idx, append_idx,
             "WHERE clause must be validated before being appended",
         )
+        # Combined WHERE is only built after the user clause is guarded.
+        join_idx = content.index('where_sql = " WHERE " + " AND ".join(conditions)')
+        self.assertLess(guard_idx, join_idx)
 
     def test_spatial_filter_where_clause_is_guarded(self):
         """Spatial-filter free-text WHERE must be validated before it is
@@ -1319,11 +1471,14 @@ class TestProviderLifecycle(unittest.TestCase):
         content = (ROOT / "providers" / "sf_vector_data_provider.py").read_text(
             encoding="utf-8"
         )
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("self._feature_count = None", body)
         self.assertIn("self.reloadData()", body)
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_geometry_insert_sql_null_handling(self):
         """get_geometry_insert_sql must return 'NULL' for empty hex strings."""
@@ -1454,10 +1609,14 @@ class TestStartupReliability(unittest.TestCase):
 
     def test_init_checks_missing_deps(self):
         content = (ROOT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("missing = []", content)
-        self.assertIn("check_package_installed", content)
+        self.assertIn("snowflake_connector_dependency_status", content)
+        self.assertIn("snowflake_connector_dependency_message", content)
+        self.assertIn("dep_status != \"ok\"", content)
         self.assertIn("QgsMessageLog.logMessage(", content)
         self.assertIn("return _StubPlugin()", content)
+        utils = (ROOT / "helpers" / "utils.py").read_text(encoding="utf-8")
+        self.assertIn("MIN_SNOWFLAKE_CONNECTOR_VERSION", utils)
+        self.assertIn("check_package_installed", utils)
 
     def test_init_catches_import_errors(self):
         """classFactory must catch load errors during plugin load and return stub.
@@ -1531,22 +1690,22 @@ class TestEditabilityCapabilities(unittest.TestCase):
         self.assertIn("ChangeGeometries", body)
 
     def test_change_geometry_values_propagates_failure(self):
-        """changeGeometryValues must propagate update_table_feature failure."""
+        """changeGeometryValues must propagate update_table_geometries failure."""
         content = self._get_provider_content()
         idx = content.index("def changeGeometryValues(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
-        self.assertIn("if not update_table_feature(context):", body)
+        self.assertIn("if not update_table_geometries(", body)
         self.assertIn("all_ok = False", body)
         self.assertIn("return all_ok", body)
 
-    def test_update_table_feature_logs_on_failure(self):
-        """update_table_feature must log to QgsMessageLog on exception."""
+    def test_update_table_geometries_logs_on_failure(self):
+        """update_table_geometries must log to QgsMessageLog on exception."""
         content = (ROOT / "helpers" / "data_base.py").read_text(encoding="utf-8")
-        idx = content.index("def update_table_feature(")
+        idx = content.index("def update_table_geometries(")
         body = content[idx:]
         self.assertIn("QgsMessageLog.logMessage(", body)
-        self.assertIn("update_table_feature failed", body)
+        self.assertIn("update_table_geometries failed", body)
 
     def _decode_uri(self, uri):
         """Replicates the decodeUri regex from helpers/utils.py for CI testing."""
@@ -1770,10 +1929,10 @@ class TestEditingOperations(unittest.TestCase):
         self.assertIn("SET", body)
         self.assertIn("WHERE", body)
 
-    def test_insert_table_feature_helper_exists(self):
-        """data_base.py must have insert_table_feature helper."""
+    def test_insert_table_features_helper_exists(self):
+        """data_base.py must have insert_table_features helper."""
         content = self._get_database_content()
-        body = self._get_func_body(content, "insert_table_feature")
+        body = self._get_func_body(content, "insert_table_features")
         self.assertIn("INSERT INTO", body)
         self.assertIn("VALUES", body)
 
@@ -1789,7 +1948,7 @@ class TestEditingOperations(unittest.TestCase):
         content = self._get_provider_content()
         for helper in [
             "update_table_attributes",
-            "insert_table_feature",
+            "insert_table_features",
             "delete_table_features",
             "alter_table_add_columns",
             "alter_table_drop_columns",
@@ -1814,7 +1973,7 @@ class TestEditingOperations(unittest.TestCase):
         content = self._get_database_content()
         for func in [
             "update_table_attributes",
-            "insert_table_feature",
+            "insert_table_features",
             "delete_table_features",
             "alter_table_add_columns",
             "alter_table_drop_columns",
@@ -1895,13 +2054,17 @@ class TestEditingOperations(unittest.TestCase):
                       "reloadData must emit dataChanged to refresh QGIS caches")
 
     def test_add_features_sets_feature_id(self):
-        """addFeatures must stamp each inserted feature with its PK as fid."""
+        """addFeatures must stamp each inserted feature with the fid the
+        reloaded cache assigns it (its position), not the raw PK value."""
         content = self._get_provider_content()
         idx = content.index("def addFeatures(self")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
-        self.assertIn("feat.setId(", body,
-                      "addFeatures must assign fid from the PK value on success")
+        self.assertIn("_stamp_inserted_feature_ids(", body,
+                      "addFeatures must assign fids on success")
+        self.assertNotIn("feat.setId(int(pk_val))", content)
+        helper = content[content.index("def _stamp_inserted_feature_ids("):]
+        self.assertIn("feat.setId(", helper)
 
     def test_default_value_clause_implemented_for_primary_key(self):
         """Provider must implement defaultValueClause() to advertise the auto-ID default."""
@@ -1932,7 +2095,14 @@ class TestGitHubIssuesFixes(unittest.TestCase):
 
         init_content = (ROOT / "__init__.py").read_text(encoding="utf-8")
         self.assertIn("_StubPlugin", init_content)
-        self.assertIn("python3 -m pip install snowflake-connector-python", init_content)
+        # Install guidance lives in helpers.utils (message builder), not as an
+        # auto-install call. __init__ must never invoke pip/subprocess.
+        self.assertNotIn("subprocess", init_content)
+        self.assertNotIn("pip._internal", init_content)
+        self.assertIn("python -m pip install --upgrade", content)
+        self.assertIn("{pin}", content)
+        self.assertIn("cryptography pyopenssl", content)
+        self.assertIn("MIN_SNOWFLAKE_CONNECTOR_VERSION", content)
 
     def test_sql_branch_qgsfield_type_default_fixed(self):
         """SQL-query branch QgsField construction should use correct default."""
@@ -2056,7 +2226,8 @@ class TestSpatialFilterPushdownGuard(unittest.TestCase):
         )
         branch_body = content[idx:next_block]
         self.assertIn("_rect_is_valid_lonlat(filter_rect)", branch_body)
-        self.assertIn("H3_CELL_TO_BOUNDARY", branch_body)
+        self.assertIn("_h3_viewport_predicate", branch_body)
+        self.assertIn("H3_CELL_TO_BOUNDARY", content)
 
     def test_geometry_branch_unchanged(self):
         """GEOMETRY branch must not be guarded (ST_GEOMETRYFROMWKT accepts
@@ -2091,7 +2262,7 @@ class TestSpatialFilterPushdownGuard(unittest.TestCase):
         for name in [
             "QgsAbstractFeatureIterator", "QgsCoordinateTransform",
             "QgsCsException", "QgsFeature", "QgsFeatureRequest",
-            "QgsGeometry", "QgsMessageLog", "Qgis",
+            "QgsGeometry", "QgsMessageLog", "QgsVectorDataProvider", "Qgis",
         ]:
             setattr(qgis_core, name, type(name, (), {}))
         qgis_pkg = types.ModuleType("qgis")
@@ -2128,7 +2299,7 @@ class TestSpatialFilterPushdownGuard(unittest.TestCase):
         helpers_mappings = types.ModuleType(
             "qgis_snowflake_connector.helpers.mappings"
         )
-        helpers_mappings.mapping_multi_single_to_geometry_type = {}
+        helpers_mappings.mapping_geometry_type_to_dimension = {}
         providers_pkg = types.ModuleType(
             "qgis_snowflake_connector.providers"
         )
@@ -2252,6 +2423,29 @@ class TestFeatureCachePoisoning(unittest.TestCase):
             "                    self._provider._features.append(QgsFeature(f))",
             content,
         )
+
+    def test_cache_gate_rejects_partial_requests(self):
+        """NoGeometry and attribute-subset scans must not fill the shared cache.
+
+        Graduated/categorized classification issues exactly that request, and
+        caching it drops geometry from every later render.
+        """
+        content = self._iterator_content()
+        idx = content.index("self._should_cache_features = (")
+        block = content[idx:idx + 500]
+        self.assertIn("and not self._request_no_geometry", block)
+        self.assertIn("and not self._partial_attributes", block)
+        self.assertLess(
+            content.index("self._request_no_geometry = ("),
+            idx,
+        )
+
+    def test_cacheable_fetch_resets_shared_feature_list(self):
+        """A full load must start from an empty list so index N stays fid N."""
+        content = self._iterator_content()
+        idx = content.index("if self._should_cache_features:")
+        window = content[idx:idx + 250]
+        self.assertIn("self._provider._features = []", window)
 
 
 class TestGeometryTypeCountFilter(unittest.TestCase):
@@ -2411,7 +2605,8 @@ class TestSingleGeomCountFastPath(unittest.TestCase):
 
     def test_featurecount_and_extent_branch_on_flag(self):
         content = self._provider()
-        self.assertEqual(content.count('getattr(self, "_single_geom_layer", False)'), 2)
+        # featureCount, extent and the MIN/MAX aggregate row filter.
+        self.assertEqual(content.count('getattr(self, "_single_geom_layer", False)'), 3)
 
     def test_tasks_set_flag_when_single_type(self):
         col = (ROOT / "tasks" / "sf_convert_column_to_layer_task.py").read_text(
@@ -2451,8 +2646,9 @@ class TestEditCacheGuards(unittest.TestCase):
 
     def test_edit_methods_call_ensure_and_guard(self):
         content = self._provider()
-        # All three edit methods repopulate the cache before indexing it.
-        self.assertEqual(content.count("self._ensure_features_loaded()"), 3)
+        # All three edit methods, plus the fid stamping after addFeatures,
+        # repopulate the cache before indexing it.
+        self.assertEqual(content.count("self._ensure_features_loaded()"), 4)
         # changeGeometryValues bounds-checks the key it indexes.
         self.assertIn("if f_key < 0 or f_key >= len(self._features):", content)
         # deleteFeatures bounds-checks each fid too.
@@ -2844,20 +3040,18 @@ class TestPrimaryKeyFilterProjection(unittest.TestCase):
 
     def test_projection_assembled_as_list_with_single_pk(self):
         content = self._iterator_content()
-        self.assertIn("inner_select = \", \".join(", content)
         self.assertIn(
-            "[quote_identifier(n) for n in list_field_names]", content
+            "quoted_fields = [quote_identifier(n) for n in list_field_names]",
+            content,
         )
-        self.assertIn("f\"select {inner_select} \"", content)
+        self.assertIn("f\"select {raw_select} \"", content)
 
-    def test_synthetic_row_column_only_without_primary_key(self):
+    def test_no_synthetic_row_number_column(self):
+        # Feature ids are fetch order, so the ROW_NUMBER() window (a global
+        # sort before LIMIT/SAMPLE) must be gone entirely.
         content = self._iterator_content()
-        idx = content.index("index_select_parts = []")
-        # The synthetic ROW_NUMBER column is guarded by the empty-PK check that
-        # immediately precedes/follows the list initialisation.
-        window = content[idx - 200 : idx + 200]
-        self.assertIn('self._provider.primary_key() == ""', window)
-        self.assertIn("sfindexsfrownumberauto", content)
+        self.assertNotIn("sfindexsfrownumberauto", content)
+        self.assertNotIn("ROW_NUMBER", content)
 
 
 class TestSpatialJoinDWithin(unittest.TestCase):

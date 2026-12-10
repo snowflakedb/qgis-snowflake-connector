@@ -2,6 +2,9 @@ DEFAULT_ROW_LIMIT = 50_000
 H3_ROW_LIMIT = 500_000
 H3_COLUMN_TYPES = frozenset({"NUMBER", "TEXT", "H3GEO"})
 
+# Import / extract download cursor chunk size (avoids materialising all rows).
+IMPORT_FETCHMANY_SIZE = 2_000
+
 
 def limit_size_for_type(
     column_type: str,

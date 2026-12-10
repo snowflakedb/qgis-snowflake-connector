@@ -57,6 +57,11 @@ class SFSQLQueryDialog(QDialog, Ui_QgsQueryResultWidgetBase):
         self.mLoadAsNewLayerGroupBox.collapsedStateChanged.connect(
             self.on_collapsed_state_changed
         )
+        # Prefill from a Browser table node (#134). Connection/schema-only
+        # contexts leave the editor empty; Ask Snowflake overwrites via set_query.
+        prefill = self._prefill_select_star(context_information)
+        if prefill:
+            self.set_query(prefill)
 
     def on_collapsed_state_changed(self, collapsed):
         self.temp_deactivated_options()
@@ -66,6 +71,23 @@ class SFSQLQueryDialog(QDialog, Ui_QgsQueryResultWidgetBase):
         self.mQueryResultsTableView.setModel(self.model)
         self.mSqlErrorText.clear()
         self.mGeometryColumnCheckBox.setChecked(False)
+
+    @staticmethod
+    def _prefill_select_star(
+        context_information: typing.Optional[typing.Dict[str, typing.Union[str, None]]],
+    ) -> str:
+        """Build ``SELECT * FROM "schema"."table"`` when both names are present."""
+        if not context_information:
+            return ""
+        schema = context_information.get("schema_name") or ""
+        table = context_information.get("table_name") or ""
+        if not schema or not table:
+            return ""
+        # Always quote so mixed-case / special-character identifiers are safe
+        # and the prefill matches the ticket's quoted form.
+        qs = '"' + str(schema).replace('"', '""') + '"'
+        qt = '"' + str(table).replace('"', '""') + '"'
+        return f"SELECT * FROM {qs}.{qt}"
 
     def set_query(self, query: str) -> None:
         """Replace the SQL editor contents (used by Ask Snowflake)."""

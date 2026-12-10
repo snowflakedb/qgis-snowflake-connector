@@ -49,7 +49,9 @@ __copyright__ = "(C) 2024 by Snowflake"
 __revision__ = "$Format:%H$"
 
 import json
+import tempfile
 import typing
+from pathlib import Path
 from qgis.PyQt.QtCore import QCoreApplication, QByteArray, QVariant, QMetaType
 from qgis.core import (
     Qgis,
@@ -85,6 +87,19 @@ from .helpers.sql import (
     qualified_table_name,
 )
 from .helpers.wrapper import parse_uri
+from .helpers.h3_export import (
+    h3_cell_text,
+    h3_copy_expression,
+    h3_values_literal,
+    is_h3_column_type,
+)
+from .helpers.bulk_load import (
+    StageUploadError,
+    format_value,
+    new_null_token,
+    stage_and_copy,
+    write_gzip_csv_chunks,
+)
 
 
 SAME_TABLE_EXPORT_MESSAGE = (
@@ -284,6 +299,10 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             schema_name=selected_schema,
             table_name=selected_table,
         )
+        # H3 source layer: export the cell index (not the cell polygon).
+        h3_source = self._h3_source(parameters, context, source)
+        h3_column_type = h3_source[0] if h3_source else None
+
         if count_table == 0:
             query_create_table = self.get_create_table_query(
                 geom_column=geom_column,
@@ -293,6 +312,8 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
                 schema_name=selected_schema,
                 table_name=selected_table,
                 use_geometry_type=use_geometry_type,
+                h3_column_type=h3_column_type,
+                h3_source_field=h3_source[1] if h3_source else None,
             )
 
             create_table(
@@ -331,28 +352,236 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             )
 
         total = 100.0 / source.featureCount() if source.featureCount() else 0
-        features = source.getFeatures()
 
         if source.featureCount() == 0:
             feedback.setProgress(100)
             return {"Rows Inserted": 0}
 
-        query_columns = quote_identifier(geom_column)
-
-        for field in source.fields():
-            if field.name().lower() == geom_column.lower():
-                continue
-            query_columns += f",{quote_identifier(field.name())}"
-
         fq_table = qualified_table_name(
             selected_database, selected_schema, selected_table
         )
+
+        rows_inserted = self._insert_via_stage(
+            source=source,
+            feedback=feedback,
+            total=total,
+            geom_column=geom_column,
+            use_geometry_type=use_geometry_type,
+            source_srid=source_srid,
+            is_snowflake_layer=is_snowflake_layer,
+            variant_columns=variant_columns,
+            fq_table=fq_table,
+            connection_name=selected_connection,
+            h3_source=h3_source,
+        )
+        if rows_inserted is None:
+            # PUT to the user stage failed: fall back to batched INSERTs.
+            rows_inserted = self._insert_via_values(
+                source=source,
+                feedback=feedback,
+                total=total,
+                geom_column=geom_column,
+                use_geometry_type=use_geometry_type,
+                source_srid=source_srid,
+                is_snowflake_layer=is_snowflake_layer,
+                variant_columns=variant_columns,
+                fq_table=fq_table,
+                connection_name=selected_connection,
+                h3_source=h3_source,
+            )
+
+        # Return the results of the algorithm. In this case our only result is
+        # the feature sink which contains the processed features, but some
+        # algorithms may return multiple feature sinks, calculated numeric
+        # statistics, etc. These should all be included in the returned
+        # dictionary, with keys matching the feature corresponding parameter
+        # or output names.
+        # return {self.OUTPUT: dest_id}
+        return {"Rows Inserted": rows_inserted}
+
+    def _h3_source(self, parameters, context, source):
+        """``(column_type, field_name)`` when the input is a Snowflake H3 layer
+        whose cell-index field is present, else ``None``."""
+        try:
+            layer = self.parameterAsVectorLayer(parameters, self.INPUT, context)
+            provider = layer.dataProvider() if layer is not None else None
+            if provider is None or provider.name() != "snowflakedb":
+                return None
+            parsed = parse_uri(provider.dataSourceUri())
+        except Exception:
+            return None
+        column_type, column_name = parsed[7], (parsed[5] or "")
+        if not is_h3_column_type(column_type):
+            return None
+        for field in source.fields():
+            if field.name().lower() == column_name.lower():
+                return column_type.upper(), field.name()
+        return None
+
+    @staticmethod
+    def _export_attribute_fields(source, geom_column, h3_source):
+        """Fields written as attribute columns: everything except the geometry
+        column and, for H3 exports, the field holding the cell index."""
+        skip = {geom_column.lower()}
+        if h3_source:
+            skip.add(h3_source[1].lower())
+        return [f for f in source.fields() if f.name().lower() not in skip]
+
+    @staticmethod
+    def _value_kind(field, is_snowflake_layer: bool) -> str:
+        """How ``format_value`` serializes this field (mirrors the rules the
+        INSERT ... VALUES builder used)."""
+        if is_snowflake_layer:
+            if field.subType() in (
+                QMetaType.Type.QString,
+                QMetaType.Type.QDate,
+                QMetaType.Type.QDateTime,
+                QMetaType.Type.QTime,
+            ):
+                return "string"
+            return "other"
+        return {
+            QMetaType.Type.QString: "string",
+            QMetaType.Type.QDate: "date",
+            QMetaType.Type.QTime: "time",
+            QMetaType.Type.QDateTime: "datetime",
+        }.get(field.type(), "other")
+
+    def _insert_via_stage(
+        self,
+        source,
+        feedback,
+        total,
+        geom_column,
+        use_geometry_type,
+        source_srid,
+        is_snowflake_layer,
+        variant_columns,
+        fq_table,
+        connection_name,
+        h3_source=None,
+    ) -> typing.Optional[int]:
+        """Load features with gzip CSV chunks -> PUT @~ -> COPY INTO.
+
+        Returns the number of rows loaded, or ``None`` when the stage upload
+        failed so the caller can fall back to ``_insert_via_values``. A cancel
+        before COPY inserts nothing.
+        """
+        attribute_fields = self._export_attribute_fields(
+            source, geom_column, h3_source
+        )
+        kinds = [self._value_kind(f, is_snowflake_layer) for f in attribute_fields]
+        quoted_columns = [quote_identifier(geom_column)] + [
+            quote_identifier(f.name()) for f in attribute_fields
+        ]
+        if h3_source:
+            geom_expr = h3_copy_expression(h3_source[0])
+        elif use_geometry_type:
+            # COPY transformations do not allow the SRID-setting function;
+            # the two-argument constructor sets the SRID directly.
+            geom_expr = f"ST_GEOMETRYFROMWKB(TO_BINARY($1, 'HEX'), {int(source_srid)})"
+        else:
+            geom_expr = "ST_GEOGFROMWKB(TO_BINARY($1, 'HEX'))"
+        select_expressions = [geom_expr]
+        for position, field in enumerate(attribute_fields, start=2):
+            if field.name() in variant_columns:
+                select_expressions.append(f"PARSE_JSON(${position})")
+            else:
+                select_expressions.append(f"${position}")
+
+        def rows():
+            for current, feature in enumerate(source.getFeatures()):
+                if feedback.isCanceled():
+                    return
+                if h3_source:
+                    cell = feature.attribute(feature.fieldNameIndex(h3_source[1]))
+                    if isinstance(cell, QVariant):
+                        cell = None if cell.isNull() else cell.value()
+                    row = [h3_cell_text(cell)]
+                else:
+                    hex_string = (
+                        QByteArray(feature.geometry().asWkb()).toHex().data().decode()
+                    )
+                    row = [hex_string or None]
+                for field, kind in zip(attribute_fields, kinds):
+                    value = feature.attribute(feature.fieldNameIndex(field.name()))
+                    if isinstance(value, QVariant):
+                        value = None if value.isNull() else value.value()
+                    row.append(format_value(value, kind))
+                yield row
+                # Leave the last part of the bar for the PUT / COPY.
+                feedback.setProgress(int(current * total * 0.9))
+
+        def execute(sql):
+            return self.sf_data_provider.execute_query(
+                sql, connection_name,
+                op_tag=build_op_tag("export", connection_name=connection_name),
+            )
+
+        # Snowflake applies NULL_IF to quoted fields too, so use a token that
+        # cannot equal a real value (e.g. a literal "\N" string).
+        null_token = new_null_token()
+        with tempfile.TemporaryDirectory(prefix="qgis_sf_export_") as tmp_dir:
+            _paths, written = write_gzip_csv_chunks(
+                rows(), Path(tmp_dir), null_token=null_token
+            )
+            if feedback.isCanceled() or written == 0:
+                return 0
+            try:
+                loaded = stage_and_copy(
+                    execute,
+                    fq_table,
+                    quoted_columns,
+                    select_expressions,
+                    Path(tmp_dir),
+                    log=lambda message: QgsMessageLog.logMessage(
+                        message, "Snowflake Plugin", Qgis.MessageLevel.Warning
+                    ),
+                    null_token=null_token,
+                )
+            except StageUploadError as exc:
+                QgsMessageLog.logMessage(
+                    f"Stage upload failed, falling back to INSERT: {exc}",
+                    "Snowflake Plugin",
+                    Qgis.MessageLevel.Warning,
+                )
+                return None
+        feedback.setProgress(100)
+        return loaded
+
+    def _insert_via_values(
+        self,
+        source,
+        feedback,
+        total,
+        geom_column,
+        use_geometry_type,
+        source_srid,
+        is_snowflake_layer,
+        variant_columns,
+        fq_table,
+        connection_name,
+        h3_source=None,
+    ) -> int:
+        """Fallback loader: batched ``INSERT ... SELECT ... FROM VALUES``."""
+        selected_connection = connection_name
+        features = source.getFeatures()
+        query_columns = quote_identifier(geom_column)
+        attribute_fields = self._export_attribute_fields(
+            source, geom_column, h3_source
+        )
+
+        for field in attribute_fields:
+            query_columns += f",{quote_identifier(field.name())}"
+
         # Use SELECT over VALUES so VARIANT/OBJECT/ARRAY columns can be
         # converted via PARSE_JSON in the SELECT projection.
-        tuple_column_count = 1 + len(source.fields())
+        tuple_column_count = 1 + len(attribute_fields)
         value_aliases = [f"c{i}" for i in range(1, tuple_column_count + 1)]
         geom_alias = value_aliases[0]
-        if use_geometry_type:
+        if h3_source:
+            geom_proj = f"v.{geom_alias}"
+        elif use_geometry_type:
             geom_proj = (
                 f"ST_SETSRID(ST_GEOMETRYFROMWKB(TO_BINARY(v.{geom_alias},"
                 f" 'HEX')), {source_srid})"
@@ -361,7 +590,7 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             geom_proj = f"ST_GEOGFROMWKB(TO_BINARY(v.{geom_alias}, 'HEX'))"
         select_projection = [geom_proj]
         tuple_position = 2
-        for field in source.fields():
+        for field in attribute_fields:
             alias = value_aliases[tuple_position - 1]
             if field.name() in variant_columns:
                 select_projection.append(f"PARSE_JSON(v.{alias})")
@@ -391,58 +620,57 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             else:
                 query += ","
 
-            if hex_string == "":
+            if h3_source:
+                cell = feature.attribute(feature.fieldNameIndex(h3_source[1]))
+                if isinstance(cell, QVariant):
+                    cell = None if cell.isNull() else cell.value()
+                query += f"({h3_values_literal(h3_source[0], cell)}"
+            elif hex_string == "":
                 query += "(NULL"
             else:
                 query += f"('{hex_string}'"
 
-            for field in source.fields():
+            for field in attribute_fields:
                 query += ","
 
-                if field.name().lower() == geom_column.lower():
-                    if hex_string == "":
+                feat_index = feature.fieldNameIndex(field.name())
+                feat_val = feature.attribute(feat_index)
+                if is_snowflake_layer:
+                    if feat_val is None:
                         query += "NULL"
+                    elif field.subType() == QMetaType.Type.QString:
+                        val = quote_literal(str(feat_val))
+                        query += val
+                    elif field.subType() in [
+                        QMetaType.Type.QDate,
+                        QMetaType.Type.QDateTime,
+                        QMetaType.Type.QTime,
+                    ]:
+                        query += quote_literal(str(feat_val))
                     else:
-                        query += f"'{hex_string}'"
+                        query += _sql_literal_from_value(feat_val)
                 else:
-                    feat_index = feature.fieldNameIndex(field.name())
-                    feat_val = feature.attribute(feat_index)
-                    if is_snowflake_layer:
-                        if feat_val is None:
-                            query += "NULL"
-                        elif field.subType() == QMetaType.Type.QString:
-                            val = quote_literal(str(feat_val))
-                            query += val
-                        elif field.subType() in [
-                            QMetaType.Type.QDate,
-                            QMetaType.Type.QDateTime,
-                            QMetaType.Type.QTime,
-                        ]:
-                            query += quote_literal(str(feat_val))
-                        else:
-                            query += _sql_literal_from_value(feat_val)
+                    if feat_val is None:
+                        query += "NULL"
+                    elif isinstance(feat_val, QVariant) and feat_val.isNull():
+                        query += "NULL"
+                    elif field.type() == QMetaType.Type.QString:
+                        val = quote_literal(str(feat_val))
+                        query += val
+                    elif field.type() == QMetaType.Type.QDate:
+                        query += quote_literal(
+                            feat_val.toString("yyyy-MM-dd")
+                        )
+                    elif field.type() == QMetaType.Type.QTime:
+                        query += quote_literal(
+                            feat_val.toString("hh:mm:ss")
+                        )
+                    elif field.type() == QMetaType.Type.QDateTime:
+                        query += quote_literal(
+                            feat_val.toString("yyyy-MM-dd hh:mm:ss")
+                        )
                     else:
-                        if feat_val is None:
-                            query += "NULL"
-                        elif isinstance(feat_val, QVariant) and feat_val.isNull():
-                            query += "NULL"
-                        elif field.type() == QMetaType.Type.QString:
-                            val = quote_literal(str(feat_val))
-                            query += val
-                        elif field.type() == QMetaType.Type.QDate:
-                            query += quote_literal(
-                                feat_val.toString("yyyy-MM-dd")
-                            )
-                        elif field.type() == QMetaType.Type.QTime:
-                            query += quote_literal(
-                                feat_val.toString("hh:mm:ss")
-                            )
-                        elif field.type() == QMetaType.Type.QDateTime:
-                            query += quote_literal(
-                                feat_val.toString("yyyy-MM-dd hh:mm:ss")
-                            )
-                        else:
-                            query += _sql_literal_from_value(feat_val)
+                        query += _sql_literal_from_value(feat_val)
             query += ")"
             rows_in_batch += 1
 
@@ -468,14 +696,7 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             cur.close()
             rows_inserted += rows_in_batch
 
-        # Return the results of the algorithm. In this case our only result is
-        # the feature sink which contains the processed features, but some
-        # algorithms may return multiple feature sinks, calculated numeric
-        # statistics, etc. These should all be included in the returned
-        # dictionary, with keys matching the feature corresponding parameter
-        # or output names.
-        # return {self.OUTPUT: dest_id}
-        return {"Rows Inserted": rows_inserted}
+        return rows_inserted
 
     def get_field_type_from_code_type(self, code_type: int) -> str:
         """
@@ -576,6 +797,7 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
                 _load_all_rows,
                 _single_geom_layer,
                 _extent_mode,
+                _subset_filter,
             ) = parse_uri(provider.dataSourceUri())
         except Exception:
             return False
@@ -700,6 +922,8 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
         schema_name: str,
         table_name: str,
         use_geometry_type: bool = False,
+        h3_column_type: typing.Optional[str] = None,
+        h3_source_field: typing.Optional[str] = None,
     ) -> str:
         """
         Generates a SQL query string to create a table in Snowflake with the specified columns and types.
@@ -711,15 +935,25 @@ class QGISSnowflakeConnectorAlgorithm(QgsProcessingAlgorithm):
             database_name (str): The name of the database.
             schema_name (str): The name of the schema.
             table_name (str): The name of the table to be created.
+            h3_column_type (str): ``NUMBER`` or ``TEXT`` when the source is an H3
+                layer; the geometry column is then created with that type.
+            h3_source_field (str): Source field holding the H3 cell index; it
+                becomes the geometry column, so it is not repeated.
 
         Returns:
             str: A SQL query string to create the table with the specified columns and types.
         """
-        geom_data_type = "GEOMETRY" if use_geometry_type else "GEOGRAPHY"
+        if h3_column_type:
+            geom_data_type = h3_column_type.upper()
+        else:
+            geom_data_type = "GEOMETRY" if use_geometry_type else "GEOGRAPHY"
         query_create_table_cols = f"{quote_identifier(geom_column)} {geom_data_type}"
-        for field in source.fields():
-            if field.name().lower() == geom_column.lower():
-                continue
+        h3_source = (
+            (h3_column_type, h3_source_field)
+            if h3_column_type and h3_source_field
+            else None
+        )
+        for field in self._export_attribute_fields(source, geom_column, h3_source):
             if is_snowflake_layer:
                 field_to_use = field.subType()
             else:

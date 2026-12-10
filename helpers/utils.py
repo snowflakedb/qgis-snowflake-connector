@@ -1,6 +1,7 @@
 from datetime import datetime
 import re
-from typing import Dict
+from typing import Dict, Optional
+from urllib.parse import quote, unquote
 from qgis.PyQt.QtCore import QSettings
 import os
 from qgis.PyQt.QtWidgets import QMessageBox
@@ -148,6 +149,26 @@ def get_qsettings() -> QSettings:
     return QSettings(
         QSettings.Format.IniFormat, QSettings.Scope.UserScope, "Snowflake", "SF_QGIS_PLUGIN"
     )
+
+
+# Plugin preference: show experimental Cortex Ask / Map brief toolbar actions.
+# Default True keeps current behaviour; set show_cortex_tools=false to hide them
+# (e.g. for a bundled install that wants a leaner UI).
+_SHOW_CORTEX_TOOLS_KEY = "show_cortex_tools"
+
+
+def show_cortex_tools_enabled() -> bool:
+    """Return whether experimental Cortex toolbar actions should be shown.
+
+    Defaults to True. Maintainers / packagers can set
+    ``show_cortex_tools=false`` under the Snowflake/SF_QGIS_PLUGIN settings
+    group without changing the default for existing users.
+    """
+    settings = get_qsettings()
+    value = settings.value(_SHOW_CORTEX_TOOLS_KEY, defaultValue=True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
 
 
 def write_to_log(string_to_write: str) -> None:
@@ -342,6 +363,48 @@ def on_handle_warning(title: str, message: str) -> None:
     msg_box.exec()
 
 
+# Minimum snowflake-connector-python version for a working SSL stack with
+# current cryptography/pyOpenSSL. Keep in sync with skill/troubleshooting.md.
+MIN_SNOWFLAKE_CONNECTOR_VERSION = "4.7.2"
+SNOWFLAKE_CONNECTOR_PACKAGE = "snowflake-connector-python"
+TROUBLESHOOTING_DOC_URL = (
+    "https://github.com/snowflakedb/qgis-snowflake-connector/blob/main/"
+    "skill/troubleshooting.md"
+)
+
+
+def _parse_version_tuple(version: str) -> tuple:
+    """Parse a PEP 440-ish version into a comparable (major, minor, patch) tuple.
+
+    Pre-release / local suffixes are ignored. Empty or unparseable strings
+    yield ``(0, 0, 0)``.
+    """
+    if not version:
+        return (0, 0, 0)
+    parts = []
+    for token in version.split(".")[:3]:
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def get_package_version(package_name: str):
+    """Return the installed package version string, or ``None`` if missing."""
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def check_package_installed(package_name) -> bool:
     """
     Checks if a given package is installed in the current Python environment.
@@ -352,13 +415,7 @@ def check_package_installed(package_name) -> bool:
     Returns:
         bool: True if the package is installed, False otherwise.
     """
-    import importlib.metadata
-
-    try:
-        importlib.metadata.distribution(package_name)
-        return True
-    except importlib.metadata.PackageNotFoundError:
-        return False
+    return get_package_version(package_name) is not None
 
 
 def check_install_package(package_name) -> bool:
@@ -373,8 +430,57 @@ def check_install_package(package_name) -> bool:
 
 
 def check_install_snowflake_connector_package() -> bool:
-    """Return True if snowflake-connector-python is installed."""
-    return check_install_package("snowflake-connector-python")
+    """Return True if snowflake-connector-python is installed at a usable version."""
+    return snowflake_connector_dependency_status()[0] == "ok"
+
+
+def snowflake_connector_dependency_status() -> tuple:
+    """Classify the snowflake-connector-python dependency.
+
+    Returns:
+        tuple: ``(status, detail)`` where *status* is one of ``\"ok\"``,
+        ``\"missing\"``, or ``\"too_old\"``, and *detail* is the installed
+        version string (or ``None`` when missing).
+    """
+    version = get_package_version(SNOWFLAKE_CONNECTOR_PACKAGE)
+    if version is None:
+        return ("missing", None)
+    if _parse_version_tuple(version) < _parse_version_tuple(
+        MIN_SNOWFLAKE_CONNECTOR_VERSION
+    ):
+        return ("too_old", version)
+    return ("ok", version)
+
+
+def snowflake_connector_dependency_message(status: str, detail) -> str:
+    """Build a user-facing message for a non-ok connector dependency status."""
+    pin = f"{SNOWFLAKE_CONNECTOR_PACKAGE}>={MIN_SNOWFLAKE_CONNECTOR_VERSION}"
+    if status == "missing":
+        reason = (
+            f"Required dependency {SNOWFLAKE_CONNECTOR_PACKAGE} is not installed."
+        )
+    elif status == "too_old":
+        reason = (
+            f"{SNOWFLAKE_CONNECTOR_PACKAGE} {detail} is below the minimum "
+            f"supported version {MIN_SNOWFLAKE_CONNECTOR_VERSION}."
+        )
+    else:
+        reason = f"Dependency check failed for {SNOWFLAKE_CONNECTOR_PACKAGE}."
+    try:
+        from .dependency_installer import manual_install_command
+
+        command = manual_install_command()
+    except Exception:  # nosec B110 - fall back to the generic command
+        command = f"python -m pip install --upgrade \"{pin}\" cryptography pyopenssl"
+    return (
+        f"Snowflake Connector: {reason}\n"
+        "Click 'Install dependencies' in the message bar (or Plugins > "
+        "Snowflake Connector), or install manually with QGIS's own Python "
+        "interpreter (on Windows, the OSGeo4W Shell):\n"
+        f"  {command}\n"
+        "Then restart QGIS.\n"
+        f"Details: {TROUBLESHOOTING_DOC_URL}"
+    )
 
 
 def get_auth_information(connection_name: str) -> dict:
@@ -471,6 +577,9 @@ def decodeUri(uri: str) -> Dict[str, str]:
         "load_all_rows",
         "single_geom_layer",
         "extent_mode",
+        # Layer definition query / Query Builder expression (#138). Value is
+        # percent-encoded so spaces and ``=`` cannot break the key= tokenizer.
+        "filter",
     ]
     matches = re.findall(
         f"({'|'.join(supported_keys)})=(.*?) *?(?={'|'.join(supported_keys)}=|$)",
@@ -485,7 +594,25 @@ def decodeUri(uri: str) -> Dict[str, str]:
         resolved = resolve_authcfg_connection_name(params["authcfg"])
         if resolved:
             params["connection_name"] = resolved
+    if "filter" in params:
+        params["filter"] = unquote(params["filter"])
     return params
+
+
+def encode_uri_filter_value(expression: str) -> str:
+    """Percent-encode a layer filter expression for embedding in a URI."""
+    return quote(expression or "", safe="")
+
+
+def set_uri_filter(uri: str, expression: Optional[str]) -> str:
+    """Return ``uri`` with ``filter=`` replaced or removed.
+
+    The expression is percent-encoded so it cannot collide with other URI keys.
+    """
+    cleaned = re.sub(r"(?:^|\s)filter=[^\s]*", "", uri or "").strip()
+    if not expression:
+        return cleaned
+    return f"{cleaned} filter={encode_uri_filter_value(expression)}".strip()
 
 
 def get_path_nodes(path: str):

@@ -12,6 +12,7 @@ __init__.py                          # classFactory entry point, dependency chec
 qgis_snowflake_connector.py          # Plugin class (initGui / unload / update check)
 qgis_snowflake_connector_algorithm.py # "Export to Snowflake" processing algorithm
 qgis_snowflake_connector_provider.py  # Processing provider registration
+processing/                           # Import, Extract-by-location, SQL, join, buffer, H3
 
 managers/
   sf_connection_manager.py           # Singleton Snowflake connection pool
@@ -30,7 +31,9 @@ entities/
 
 helpers/
   sql.py          # quote_identifier, quote_literal, qualified_table_name
-  utils.py        # Settings, auth, URI parsing, dependency install
+  geometry_filter.py # Layer/selection → WKT for spatial filter (#136)
+  spatial_predicate.py # Shared ST_* predicate builder (dialog + Processing)
+  utils.py        # Settings, auth, URI parsing, dependency version check
   mappings.py     # Snowflake type -> QMetaType/QgsWkbTypes maps
   limits.py       # Row-fetch limits (DEFAULT_ROW_LIMIT, H3_ROW_LIMIT)
   data_base.py    # Schema/table DDL helpers, INFORMATION_SCHEMA queries
@@ -47,6 +50,7 @@ dialogs/
   sf_connection_string_dialog.py     # Connection settings (auth, key pair, SSO)
   sf_data_source_manager_widget.py   # Data Source Manager tab
   sf_sql_query_dialog.py             # SQL query execution dialog
+  sf_spatial_filter_dialog.py        # Download with spatial filter (#136)
   sf_ask_dialog.py                   # Ask Snowflake (Cortex) question -> SQL
   sf_map_brief_dialog.py             # Map brief (Cortex)
   sf_new_table_dialog.py / sf_new_schema_dialog.py
@@ -124,9 +128,20 @@ For deep dives into specific subsystems, see the companion files:
 - [connection-manager.md](connection-manager.md) -- Connection lifecycle, auth types, reconnect, QUERY_TAG telemetry
 - [data-providers.md](data-providers.md) -- Provider hierarchy, fields, features, H3 conversion
 - [export-algorithm.md](export-algorithm.md) -- Export to Snowflake, H3-aware export, VARIANT handling
+- [regression-tests.md](regression-tests.md) -- Test layers, live end-to-end suite, manual UI checklist
 - [troubleshooting.md](troubleshooting.md) -- Common errors, debugging strategies, known issues
 
+## Regression rule (mandatory)
+
+Whenever a new feature or capability is added (or existing behaviour changes), you MUST:
+
+1. **Add or update tests** for it: pure-Python tests in `test/test_*.py` and, for anything that touches Snowflake, providers, Processing algorithms, export/edit paths, dependencies or QGIS registration, a test in `test/e2e_regression.py` (plus a line in the manual checklist if it is UI-only).
+2. **Run the regression tests before declaring the work done**: the Layer 1 commands, and the live suite (`test/e2e_regression.py`, at least the install and read-only tiers; the write tier too when export/edit/Processing-write code changed) as described in [regression-tests.md](regression-tests.md). Do not claim "end-to-end tested" unless the live suite was actually run; state which tiers ran and which were skipped (and why, e.g. MFA connection, write tier not approved).
+3. **Report results honestly**: list tiers run, pass/fail/skip counts, and anything not covered. Never run write-tier tests against an account without the owner's go-ahead.
+
 ## Testing
+
+Full map of test layers, how to run the live suite, and the manual UI checklist: [regression-tests.md](regression-tests.md).
 
 Tests live in `test/test_issue_regressions.py` and `test/test_extent_mode_and_cortex.py`. They use source-file assertions and pure-helper unit tests (no Snowflake connection needed):
 
