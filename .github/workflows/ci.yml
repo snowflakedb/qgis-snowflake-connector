@@ -12,6 +12,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # Tests read UTF-8 sources with the default encoding; Windows defaults to cp1252.
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
