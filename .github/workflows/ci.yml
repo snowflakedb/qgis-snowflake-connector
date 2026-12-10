@@ -52,6 +52,9 @@ jobs:
       - name: Run plugin-improvement tests
         run: python test/test_plugin_improvements.py -v
 
+      - name: Run local grid (mine grid) tests
+        run: python test/test_local_grid.py -v
+
       - name: Run repository precheck tests
         run: python test/test_precheck_repo.py -v
 

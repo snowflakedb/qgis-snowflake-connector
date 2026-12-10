@@ -498,7 +498,7 @@ class TestSpatialFilterDialogSource(unittest.TestCase):
         source = self._read()
         self.assertIn("def _target_crs(self)", source)
         self.assertIn('geo_column_type == "GEOMETRY"', source)
-        self.assertIn("fromEpsgId", source)
+        self.assertIn("resolve_srid_crs(self.connection_name, self.srid)", source)
 
     def test_extent_transforms_to_target_crs(self):
         source = self._read()

@@ -400,7 +400,7 @@ class TestDevCorrectnessFixes(unittest.TestCase):
     def test_import_from_snowflake_crs_not_hardcoded(self):
         source = self._read("processing/import_from_snowflake.py")
         self.assertNotIn('QgsCoordinateReferenceSystem("EPSG:4326")', source)
-        self.assertIn("QgsCoordinateReferenceSystem.fromEpsgId", source)
+        self.assertIn("resolve_srid_crs(connection_name, srid)", source)
 
     def test_overwrite_parameter_on_all_create_or_replace(self):
         for filename in [

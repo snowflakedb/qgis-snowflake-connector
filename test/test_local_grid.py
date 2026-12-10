@@ -191,10 +191,38 @@ class TestResolverWithQgis(unittest.TestCase):
         good = crs_resolver.build_engcrs_wkt("g", "usft")
         error, unit = crs_resolver.validate_mine_grid_wkt(good)
         self.assertIsNone(error)
-        self.assertIn("foot", unit.lower())
+        self.assertIn("feet", unit.lower())
         geographic = QgsCoordinateReferenceSystem("EPSG:4326").toWkt()
         self.assertIsNotNone(crs_resolver.validate_mine_grid_wkt(geographic)[0])
         self.assertIsNotNone(crs_resolver.validate_mine_grid_wkt("garbage")[0])
+
+    def _memory_layer(self, crs_def):
+        from qgis.core import QgsFeature, QgsGeometry, QgsVectorLayer
+
+        layer = QgsVectorLayer(f"Polygon?crs={crs_def}", "f", "memory")
+        feat = QgsFeature()
+        feat.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0,10 0,10 10,0 10,0 0))"))
+        layer.dataProvider().addFeatures([feat])
+        return layer
+
+    def test_filter_geometry_local_xy_is_not_transformed(self):
+        from helpers.geometry_filter import collect_filter_geometry
+
+        layer = self._memory_layer("EPSG:3857")
+        wkt, _info = collect_filter_geometry(
+            layer, False, target_crs=None, local_xy=True
+        )
+        self.assertIn("10 10", wkt)
+
+    def test_filter_geometry_rejects_local_grid_vs_epsg(self):
+        from helpers.geometry_filter import GeometryFilterError, collect_filter_geometry
+
+        layer = self._memory_layer("EPSG:3857")
+        grid = QgsCoordinateReferenceSystem.fromWkt(
+            crs_resolver.build_engcrs_wkt("g", "ft")
+        )
+        with self.assertRaises(GeometryFilterError):
+            collect_filter_geometry(layer, False, target_crs=grid)
 
 
 if __name__ == "__main__":
