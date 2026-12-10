@@ -82,6 +82,9 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._wkb_type = None
         self._extent = None
         self._column_geom = None
+        # Default so createProvider() can inspect an invalid provider whose URI
+        # failed to parse (the early return below skips parse_uri's assignment).
+        self._geo_column_type = None
         self._fields = None
         self._feature_count = None
         self.filter_where_clause = None

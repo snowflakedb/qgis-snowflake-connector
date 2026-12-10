@@ -14,6 +14,7 @@ from qgis.core import (
     QgsField,
     QgsFeature,
     QgsGeometry,
+    QgsGeometryCollection,
     QgsWkbTypes,
     QgsCoordinateReferenceSystem,
 )
@@ -57,7 +58,19 @@ def _pick_wkb_type(geo_types):
         return QgsWkbTypes.Type.MultiLineString
     if categories == {"polygon"}:
         return QgsWkbTypes.Type.MultiPolygon
+    # Memory sinks reject Unknown, and a GeometryCollection sink rejects plain
+    # Point/Polygon features, so the write loop wraps each geometry in a
+    # one-part collection (see _wrap_in_collection).
     return QgsWkbTypes.Type.GeometryCollection
+
+
+def _wrap_in_collection(geom):
+    """Wrap a geometry in a one-part GeometryCollection (no-op if already one)."""
+    if geom.isNull() or QgsWkbTypes.flatType(geom.wkbType()) == QgsWkbTypes.Type.GeometryCollection:
+        return geom
+    collection = QgsGeometryCollection()
+    collection.addGeometry(geom.constGet().clone())
+    return QgsGeometry(collection)
 
 
 class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
@@ -233,6 +246,12 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             parameters, self.OUTPUT, context,
             fields, wkb_type, crs,
         )
+        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+            # QGIS leaves GeometryCollection memory layers without a layer CRS
+            # (only the provider has it), so set it explicitly.
+            out_layer = context.getMapLayer(dest_id)
+            if out_layer is not None:
+                out_layer.setCrs(crs)
 
         select_cols = ", ".join(quote_identifier(c) for c in col_names)
         geo_select = f"ST_ASWKB({quote_identifier(geo_col)}) AS _wkb"
@@ -267,6 +286,8 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             row_cursor.close()
 
         total = len(rows)
+        written = 0
+        skipped = 0
         for i, row in enumerate(rows):
             if feedback.isCanceled():
                 break
@@ -297,10 +318,28 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             if wkb is not None:
                 geom = QgsGeometry()
                 geom.fromWkb(bytes(wkb) if not isinstance(wkb, bytes) else wkb)
+                if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+                    geom = _wrap_in_collection(geom)
                 feat.setGeometry(geom)
 
-            sink.addFeature(feat)
+            if sink.addFeature(feat):
+                written += 1
+            else:
+                skipped += 1
+                if skipped <= 5:
+                    feedback.reportError(
+                        f"Could not write feature at row {i + 1} to the output layer"
+                    )
             feedback.setProgress(int((i + 1) / total * 100) if total else 100)
 
-        feedback.pushInfo(f"Imported {total} features from {fq_table}")
+        if skipped > 5:
+            feedback.reportError(f"{skipped} features in total could not be written")
+        if written == 0 and total > 0:
+            raise QgsProcessingException(
+                f"None of the {total} fetched features could be written to the output layer"
+            )
+        if skipped:
+            feedback.pushInfo(f"Imported {written} of {total} features from {fq_table}")
+        else:
+            feedback.pushInfo(f"Imported {total} features from {fq_table}")
         return {self.OUTPUT: dest_id}

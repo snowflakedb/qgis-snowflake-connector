@@ -384,6 +384,19 @@ class TestDevCorrectnessFixes(unittest.TestCase):
         self.assertIn("get_srid_from_table_geo_column", source)
         self.assertIn("get_type_from_table_geo_column", source)
 
+    def test_import_from_snowflake_mixed_geometry_sink(self):
+        source = self._read("processing/import_from_snowflake.py")
+        start = source.index("def _pick_wkb_type")
+        body = source[start:source.index("class ImportFromSnowflakeAlgorithm")]
+        # Memory sinks reject Unknown; mixed geometries are wrapped instead.
+        self.assertIn("def _wrap_in_collection", body)
+        self.assertIn("_wrap_in_collection(geom)", source)
+        self.assertIn("out_layer.setCrs(crs)", source,
+                      "GeometryCollection memory layers need an explicit layer CRS")
+        self.assertIn("if sink.addFeature(feat):", source,
+                      "addFeature result must be checked")
+        self.assertIn("raise QgsProcessingException", source[source.index("written == 0"):])
+
     def test_import_from_snowflake_crs_not_hardcoded(self):
         source = self._read("processing/import_from_snowflake.py")
         self.assertNotIn('QgsCoordinateReferenceSystem("EPSG:4326")', source)
