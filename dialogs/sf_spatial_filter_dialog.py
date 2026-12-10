@@ -35,9 +35,12 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsProject,
+    QgsUnitTypes,
     QgsVectorLayer,
 )
 from qgis.gui import QgsMapToolExtent, QgsMapLayerComboBox
+
+from ..local_grid.crs_resolver import is_engineering_crs, resolve_srid_crs
 
 
 class SFSpatialFilterDialog(QDialog):
@@ -63,10 +66,13 @@ class SFSpatialFilterDialog(QDialog):
         self.table = table
         self.geo_column = geo_column
         self.geo_column_type = (geo_column_type or "GEOGRAPHY").upper()
+        # GEOMETRY SRID 0 is a local Cartesian grid: keep it instead of
+        # defaulting to 4326 (which would mislabel the filter geometry).
+        default_srid = 0 if self.geo_column_type == "GEOMETRY" else 4326
         try:
-            self.srid = int(srid) if srid else 4326
+            self.srid = int(srid) if srid else default_srid
         except (TypeError, ValueError):
-            self.srid = 4326
+            self.srid = default_srid
         self.extent = None
         self._previous_map_tool = None
         self._extent_tool = None
@@ -274,16 +280,15 @@ class SFSpatialFilterDialog(QDialog):
         return self.geo_column_type != "GEOMETRY"
 
     def _target_crs(self) -> QgsCoordinateReferenceSystem:
+        """Table CRS; invalid for a GEOMETRY column with an unresolved SRID."""
         if self.geo_column_type == "GEOMETRY":
-            srid = self.srid if self.srid else 0
-            if srid:
-                crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
-                if crs is not None and crs.isValid():
-                    return crs
-                crs = QgsCoordinateReferenceSystem()
-                if crs.createFromSrid(int(srid)) and crs.isValid():
-                    return crs
+            return resolve_srid_crs(self.connection_name, self.srid)
         return QgsCoordinateReferenceSystem("EPSG:4326")
+
+    def _is_local_xy(self) -> bool:
+        """True when the table coordinates are a local grid with no known CRS."""
+        crs = self._target_crs()
+        return self.geo_column_type == "GEOMETRY" and not crs.isValid()
 
     def _on_source_changed(self, *_args):
         use_extent = self._filter_source() == self.SOURCE_EXTENT
@@ -353,6 +358,7 @@ class SFSpatialFilterDialog(QDialog):
                 target_crs=self._target_crs(),
                 require_lonlat=self._require_lonlat(),
                 allow_simplify=allow_simplify,
+                local_xy=self._is_local_xy(),
             )
             self._filter_wkt = wkt
             self._filter_info = info
@@ -400,9 +406,11 @@ class SFSpatialFilterDialog(QDialog):
             self._refresh_filter_geometry(allow_simplify=True)
 
     def _extent_crs_authid(self) -> str:
+        if self._is_local_xy():
+            return "local XY"
         crs = self._target_crs()
         authid = crs.authid() if crs is not None and crs.isValid() else ""
-        return authid or "EPSG:4326"
+        return authid or crs.description() or "EPSG:4326"
 
     def _update_extent_labels(self):
         authid = self._extent_crs_authid()
@@ -428,6 +436,14 @@ class SFSpatialFilterDialog(QDialog):
             and target_crs.isValid()
             and source_crs != target_crs
         ):
+            if is_engineering_crs(source_crs) != is_engineering_crs(target_crs):
+                raise ValueError(
+                    f"{source_crs.authid() or source_crs.description()} cannot be "
+                    f"converted to the table CRS "
+                    f"({target_crs.authid() or target_crs.description()}): one is "
+                    f"a local Cartesian grid. Set the project CRS to the mine "
+                    f"grid first."
+                )
             transform = QgsCoordinateTransform(
                 source_crs, target_crs, QgsProject.instance()
             )
@@ -516,6 +532,8 @@ class SFSpatialFilterDialog(QDialog):
                 elif self._extent_tool is not None:
                     canvas.unsetMapTool(self._extent_tool)
             self._set_extent_fields(extent)
+        except ValueError as e:
+            QMessageBox.warning(self, "Error", f"Could not use drawn extent: {e}")
         finally:
             self._extent_tool = None
             self._previous_map_tool = None
@@ -545,7 +563,10 @@ class SFSpatialFilterDialog(QDialog):
 
     def _distance_units_label(self) -> str:
         if self.geo_column_type == "GEOMETRY":
-            return f"units of {self._extent_crs_authid()}"
+            crs = self._target_crs()
+            if crs.isValid():
+                return QgsUnitTypes.toString(crs.mapUnits())
+            return "grid units"
         return "meters"
 
     def _update_distance_ui(self):

@@ -16,7 +16,6 @@ from qgis.core import (
     QgsGeometry,
     QgsGeometryCollection,
     QgsWkbTypes,
-    QgsCoordinateReferenceSystem,
 )
 from qgis.PyQt.QtCore import QCoreApplication, QDate, QDateTime, QMetaType, QTime
 from qgis.PyQt.QtGui import QIcon
@@ -157,6 +156,7 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             predicate_has_statement_breakers,
         )
         from ..helpers.mappings import create_qgs_field
+        from ..local_grid.crs_resolver import resolve_srid_crs
         from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
         connection_name = self.parameterAsString(parameters, self.CONNECTION, context)
@@ -181,10 +181,12 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
         geo_column_type = get_geo_column_type(geo_col, ctx_info) or "GEOGRAPHY"
 
         if geo_column_type == "GEOMETRY":
+            # SRID 0 is a valid "local Cartesian grid" value; do not turn it
+            # into 4326. Unknown (empty table / lookup error) is also local.
             try:
-                srid = get_srid_from_table_geo_column(geo_col, table, ctx_info) or 4326
+                srid = get_srid_from_table_geo_column(geo_col, table, ctx_info) or 0
             except Exception:
-                srid = 4326
+                srid = 0
         else:
             srid = 4326
 
@@ -241,7 +243,7 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             fields.append(create_qgs_field(col_name, qt_type))
             col_names.append(col_name)
 
-        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
+        crs = resolve_srid_crs(connection_name, srid)
         (sink, dest_id) = self.parameterAsSink(
             parameters, self.OUTPUT, context,
             fields, wkb_type, crs,

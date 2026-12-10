@@ -52,6 +52,7 @@ from qgis.core import (
     Qgis,
     QgsMessageLog,
     QgsApplication,
+    QgsProject,
     QgsProviderRegistry,
 )
 from qgis.PyQt.QtGui import QIcon
@@ -70,6 +71,9 @@ from .helpers.toolbar import (
     uri_has_extent_mode,
 )
 from .helpers.utils import ensure_auth_master_password, get_connection_child_groups
+
+from .local_grid import crs_resolver as local_grid_crs
+from .local_grid.project_crs import handle_layers_added
 
 from qgis.gui import QgsGui
 
@@ -220,6 +224,7 @@ class QGISSnowflakeConnectorPlugin(object):
 
         if self.iface is not None:
             self._init_toolbar()
+            self._init_local_grid()
 
         register_sf_functions()
         # Unlock the auth-DB master password on the GUI thread so later
@@ -262,6 +267,34 @@ class QGISSnowflakeConnectorPlugin(object):
             self.toolbar.addAction(action)
             self.menu.addAction(action)
             self.actions.append(action)
+
+    def _init_local_grid(self):
+        """Opt-in mine-grid (local Cartesian CRS) feature: menu flag + project CRS guard."""
+        grid_action = QAction(
+            "Enable mine grids (local grid)", self.iface.mainWindow()
+        )
+        grid_action.setCheckable(True)
+        grid_action.setChecked(local_grid_crs.is_enabled())
+        grid_action.setToolTip(
+            "Show the Mine grids section in the connection dialog "
+            "(maps a GEOMETRY SRID such as 0 to a local Cartesian CRS)."
+        )
+        grid_action.toggled.connect(local_grid_crs.set_enabled)
+        self.menu.addSeparator()
+        self.menu.addAction(grid_action)
+        QgsProject.instance().layersAdded.connect(self._on_layers_added)
+
+    def _on_layers_added(self, layers):
+        try:
+            handle_layers_added(
+                layers, QgsProject.instance(), self.iface.messageBar()
+            )
+        except Exception as e:  # never let the CRS guard break layer loading
+            QgsMessageLog.logMessage(
+                f"Mine-grid project CRS check failed: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
 
     def _selected_layers(self):
         if self.iface is None:
@@ -421,6 +454,10 @@ class QGISSnowflakeConnectorPlugin(object):
             self.iface.deregisterLocatorFilter(self.locator_filter)
 
         if self.iface is not None:
+            try:
+                QgsProject.instance().layersAdded.disconnect(self._on_layers_added)
+            except (TypeError, RuntimeError):  # not connected
+                pass
             for action in self.actions:
                 self.iface.removePluginMenu("Snowflake", action)
                 if self.toolbar is not None:

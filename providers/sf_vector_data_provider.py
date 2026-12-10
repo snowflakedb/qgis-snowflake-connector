@@ -48,6 +48,7 @@ from ..helpers.utils import (
 from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
 from ..helpers.wrapper import parse_uri
+from ..local_grid.crs_resolver import resolve_srid_crs
 from ..helpers.sql import (
     identifiers_equal,
     quote_identifier,
@@ -132,8 +133,9 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             self._is_valid = False
             return
 
-        if self._srid:
-            self._crs = QgsCoordinateReferenceSystem.fromEpsgId(int(self._srid))
+        if self._srid not in (None, ""):
+            # Mine-grid mapping first, then EPSG:<srid>, else invalid CRS.
+            self._crs = resolve_srid_crs(self._connection_name, self._srid)
         else:
             self._crs = QgsCoordinateReferenceSystem()
 

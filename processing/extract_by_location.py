@@ -131,6 +131,7 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
         )
         from ..helpers.spatial_predicate import build_spatial_predicate
         from ..helpers.sql import quote_identifier
+        from ..local_grid.crs_resolver import resolve_srid_crs
 
         layer = self.parameterAsVectorLayer(parameters, self.FILTER_LAYER, context)
         if layer is None or not layer.isValid():
@@ -158,13 +159,16 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
                     "ST_DWITHIN requires a Distance greater than zero."
                 )
 
+        local_xy = False
         if geo_column_type == "GEOMETRY":
-            try:
-                target_crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
-            except Exception:
-                target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
-            if target_crs is None or not target_crs.isValid():
-                target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
+            # Mine-grid mapping, then EPSG:<srid>. An unresolved SRID (for
+            # example 0) is a local Cartesian grid: use the filter geometry
+            # as-is with no transform.
+            connection_name = self.parameterAsString(
+                parameters, self.CONNECTION, context
+            )
+            target_crs = resolve_srid_crs(connection_name, srid)
+            local_xy = not target_crs.isValid()
             require_lonlat = False
         else:
             target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
@@ -177,6 +181,7 @@ class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
                 target_crs=target_crs,
                 require_lonlat=require_lonlat,
                 allow_simplify=False,
+                local_xy=local_xy,
             )
         except GeometryFilterTooLargeError as exc:
             raise QgsProcessingException(

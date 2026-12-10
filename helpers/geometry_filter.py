@@ -173,6 +173,15 @@ def _target_crs_or_raise(target_crs):
     return crs
 
 
+def _is_engineering_crs(crs) -> bool:
+    try:
+        from qgis.core import Qgis
+
+        return bool(crs.isValid()) and crs.type() == Qgis.CrsType.Engineering
+    except Exception:
+        return False
+
+
 def _iter_source_features(layer, selected_only: bool):
     if selected_only:
         return layer.getSelectedFeatures()
@@ -188,6 +197,7 @@ def collect_filter_geometry(
     max_wkt_chars: int = DEFAULT_MAX_WKT_CHARS,
     require_lonlat: bool = False,
     allow_simplify: bool = False,
+    local_xy: bool = False,
 ) -> Tuple[str, GeometryFilterInfo]:
     """Build a single WKT filter geometry from a vector layer.
 
@@ -208,6 +218,10 @@ def collect_filter_geometry(
     require_lonlat:
         When True, reject results whose bounding box falls outside WGS84
         lon/lat (GEOGRAPHY / H3 predicates).
+    local_xy:
+        When True the table column has an unresolved SRID (for example 0, a
+        local Cartesian grid): geometry coordinates are used as-is with no
+        CRS transform and ``target_crs`` is ignored.
     allow_simplify:
         When True and the WKT is oversized, apply ``simplify_to_fit``.
         When False, raise ``GeometryFilterTooLargeError`` so the UI can ask
@@ -244,13 +258,27 @@ def collect_filter_geometry(
             "No features are selected on the chosen layer."
         )
 
-    dest_crs = _target_crs_or_raise(target_crs)
     source_crs = layer.crs()
     transform = None
-    if source_crs is not None and source_crs.isValid() and source_crs != dest_crs:
-        transform = QgsCoordinateTransform(
-            source_crs, dest_crs, QgsProject.instance()
-        )
+    if not local_xy:
+        dest_crs = _target_crs_or_raise(target_crs)
+        if (
+            source_crs is not None
+            and source_crs.isValid()
+            and source_crs != dest_crs
+        ):
+            # QGIS passes coordinates through unchanged between an engineering
+            # CRS and any other CRS, which would silently mis-place the filter.
+            if _is_engineering_crs(dest_crs) != _is_engineering_crs(source_crs):
+                raise GeometryFilterError(
+                    f"The filter layer CRS ({source_crs.authid() or source_crs.description()}) "
+                    f"cannot be converted to the table CRS "
+                    f"({dest_crs.authid() or dest_crs.description()}) because one "
+                    f"is a local Cartesian grid. Use a layer in the same CRS."
+                )
+            transform = QgsCoordinateTransform(
+                source_crs, dest_crs, QgsProject.instance()
+            )
 
     geoms: List = []
     count = 0

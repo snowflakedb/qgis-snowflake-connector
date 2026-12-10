@@ -13,6 +13,7 @@ from qgis.core import (
     QgsMapRendererParallelJob,
     QgsMapSettings,
     QgsProject,
+    QgsUnitTypes,
     QgsVectorLayer,
 )
 from qgis.PyQt.QtCore import QSize
@@ -20,6 +21,7 @@ from qgis.PyQt.QtGui import QColor, QImage
 
 from .cortex import assess_view, build_map_context, format_layer_block
 from .toolbar import uri_has_extent_mode
+from ..local_grid.crs_resolver import is_engineering_crs
 
 
 def _extent_as_4326_wkt(canvas) -> str:
@@ -35,6 +37,22 @@ def _extent_as_4326_wkt(canvas) -> str:
         except Exception:
             return "extent unavailable"
     return extent.asWktPolygon()
+
+
+def _canvas_extent_for_brief(canvas) -> Tuple[str, str]:
+    """Return ``(extent_wkt, crs_label)`` for the Map brief context.
+
+    A local Cartesian canvas (engineering or no CRS) is reported as planar XY
+    in its own units; transforming it to EPSG:4326 would be meaningless.
+    """
+    canvas_crs = canvas.mapSettings().destinationCrs()
+    if not canvas_crs.isValid() or is_engineering_crs(canvas_crs):
+        extent_wkt = canvas.extent().asWktPolygon()
+        if canvas_crs.isValid():
+            unit = QgsUnitTypes.toString(canvas_crs.mapUnits())
+            return extent_wkt, f"local grid XY, {unit}, not lon/lat"
+        return extent_wkt, "local XY, unknown units, not lon/lat"
+    return _extent_as_4326_wkt(canvas), "EPSG:4326"
 
 
 def _geometry_kind(layer: QgsVectorLayer) -> str:
@@ -276,9 +294,11 @@ def build_canvas_map_context(
     except Exception:
         scale = 0.0
     crs = canvas.mapSettings().destinationCrs()
-    authid = crs.authid() if crs.isValid() else "unknown"
+    authid = (crs.authid() or crs.description()) if crs.isValid() else "unknown"
+    extent_wkt, extent_crs_label = _canvas_extent_for_brief(canvas)
     return build_map_context(
-        extent_wkt=_extent_as_4326_wkt(canvas),
+        extent_wkt=extent_wkt,
+        extent_crs_label=extent_crs_label,
         scale=scale,
         crs_authid=authid,
         layer_blocks=blocks,

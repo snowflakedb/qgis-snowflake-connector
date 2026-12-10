@@ -798,6 +798,7 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
             geo_column_type = (self.geom_type or "GEOGRAPHY").upper()
             srid = 4326
             if geo_column_type == "GEOMETRY":
+                # SRID 0 is a local Cartesian grid, not "unknown, assume 4326".
                 try:
                     srid = (
                         get_srid_from_table_geo_column(
@@ -811,10 +812,10 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                                 "geo_column": self.geom_column,
                             },
                         )
-                        or 4326
+                        or 0
                     )
                 except Exception:
-                    srid = 4326
+                    srid = 0
 
             dialog = SFSpatialFilterDialog(
                 connection_name=self.connection_name,
