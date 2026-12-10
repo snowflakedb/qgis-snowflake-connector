@@ -11,6 +11,20 @@ Contents:
 .. toctree::
    :maxdepth: 2
 
+Requirements
+============
+
+* QGIS **3.34.1–4.99** (including QGIS 4 / Qt6).
+* Python package ``snowflake-connector-python`` **≥ 4.7.2** in the same
+  interpreter QGIS uses, plus a matching ``cryptography`` / ``pyOpenSSL``
+  pair (upgrade those two together).
+* If the connector is missing or too old, the plugin loads as a no-op stub
+  and writes install steps to **Log Messages → Snowflake Plugin**. See the
+  project README and ``skill/troubleshooting.md``.
+* Ask Snowflake / Map brief (Cortex) are experimental. Hide them from the
+  toolbar and menu with plugin setting ``show_cortex_tools=false`` under the
+  Snowflake / ``SF_QGIS_PLUGIN`` settings group (default remains visible).
+
 Large tables and oversized spatial workflows
 =======================================
 

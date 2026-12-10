@@ -33,7 +33,7 @@ helpers/
   sql.py          # quote_identifier, quote_literal, qualified_table_name
   geometry_filter.py # Layer/selection → WKT for spatial filter (#136)
   spatial_predicate.py # Shared ST_* predicate builder (dialog + Processing)
-  utils.py        # Settings, auth, URI parsing, dependency install
+  utils.py        # Settings, auth, URI parsing, dependency version check
   mappings.py     # Snowflake type -> QMetaType/QgsWkbTypes maps
   limits.py       # Row-fetch limits (DEFAULT_ROW_LIMIT, H3_ROW_LIMIT)
   data_base.py    # Schema/table DDL helpers, INFORMATION_SCHEMA queries

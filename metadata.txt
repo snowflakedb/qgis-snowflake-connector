@@ -7,7 +7,7 @@ name=Snowflake Connector for QGIS
 qgisMinimumVersion=3.34.1
 qgisMaximumVersion=4.99
 description=This package includes the Snowflake Connector for QGIS.
-version=1.1.1
+version=1.1.2
 author=Snowflake Inc.
 email=erick.cuberojimenez@snowflake.com
 
@@ -20,7 +20,20 @@ repository=https://github.com/snowflakedb/qgis-snowflake-connector/
 # Recommended items:
 
 hasProcessingProvider=yes
-changelog=1.1.1 - Cortex Ask/Map brief hardening (release candidate):
+changelog=1.1.2 - Spatial filters, large-table UX, and default-grade readiness:
+ * Geometry-based spatial filter (#136): Browser Download with spatial filter
+   supports layer geometry / selection predicates; Processing Extract Snowflake
+   table by location; GEOMETRY bbox uses column SRID.
+ * Persist layer Filter / Query Builder as URI filter=; prefill Execute SQL
+   from Browser table nodes; improve oversized-table / map-extent loading UX.
+ * Fix mixed-geometry import sink and provider defaults for invalid URIs.
+ * Minimum snowflake-connector-python >= 4.7.2 with clearer missing/too-old
+   stub messaging (no auto-pip); optional show_cortex_tools=false to hide
+   experimental Ask / Map brief toolbar actions.
+ * Cross-platform CI (Windows/macOS) and QGIS Docker jobs; gated optional
+   plugins.qgis.org upload; packager proposal and docs.qgis.org draft pages;
+   homepage metadata points at the GitHub README.
+ 1.1.1 - Cortex Ask/Map brief hardening (release candidate):
  * Normalize AI_COMPLETE escapes (literal \\n / \\") for Ask SQL and Map brief
    section parsing; drop leftover escaped dumps from Other.
  * Map brief prompts: visual-only / anti-hallucination rules; multimodal-only
