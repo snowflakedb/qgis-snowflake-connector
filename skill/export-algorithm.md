@@ -24,7 +24,9 @@ use_geometry_type    # source SRID != 4326 -> GEOMETRY, else GEOGRAPHY
 
 ## SQL Generation Strategy
 
-Uses `INSERT INTO ... SELECT ... FROM VALUES ... AS v(c1, c2, ...)` pattern. This allows:
+Default path (`helpers/bulk_load.py`): features are written as gzip CSV chunks (~100k rows, hex WKB first, NULL as `\N`), uploaded with one `PUT` to the user stage `@~/qgis_export/<uuid>/`, loaded by one `COPY INTO <table> (cols) FROM (SELECT <geom expr>, $2, PARSE_JSON($n), ... FROM @~/qgis_export/<uuid>/)` and the stage prefix is `REMOVE`d in a `finally`. `Rows Inserted` is the sum of COPY's `rows_loaded`; cancelling before COPY inserts nothing. If the `PUT` fails (e.g. blocked cloud storage) the algorithm falls back to the VALUES path below.
+
+Fallback path: `INSERT INTO ... SELECT ... FROM VALUES ... AS v(c1, c2, ...)` pattern (5,000 rows per statement). This allows:
 - VARIANT columns to be wrapped with `PARSE_JSON(v.cN)` in the SELECT projection
 - Geometry columns to use spatial functions in the SELECT projection
 - H3 columns to pass through raw values

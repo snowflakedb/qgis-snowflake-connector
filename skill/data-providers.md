@@ -60,16 +60,22 @@ Maps Snowflake types to QgsField via `mapping_snowflake_qgis_type`. Note: for H3
 
 ### Query Construction
 
-For GEOGRAPHY/GEOMETRY:
+For GEOGRAPHY/GEOMETRY the filters and any `SAMPLE`/`LIMIT` run on the raw rows; `ST_ASWKB` is projected on the outer query so it only evaluates the rows returned:
 ```sql
-SELECT {field_cols}, ST_ASWKB({geom}), {geom}, ROW_NUMBER()...
-FROM {table} WHERE ST_ASGEOJSON({geom}):type::string IN (...)
+SELECT {field_cols}, ST_ASWKB(sfgeomrawauto)
+FROM (
+  SELECT * FROM (
+    SELECT {field_cols}, {geom} AS sfgeomrawauto
+    FROM {table} WHERE ST_DIMENSION({geom}) = <0|1|2> [AND viewport / subset filters]
+  ) SAMPLE (N ROWS)   -- or LIMIT N, only for limited / map-extent layers
+)
 ```
+The layer type filter is `ST_DIMENSION` (shared with COUNT/extent via `_geometry_type_filter()`); GeometryCollections that pass it are skipped client side in `fetchFeature`.
 
 For H3 (NUMBER/TEXT):
 ```sql
-SELECT {field_cols}, ST_ASWKB(H3_CELL_TO_BOUNDARY({geom})), {geom}|H3_INT_TO_STRING(...), ...
-FROM {table} WHERE {geom} IS NOT NULL   -- after load-time H3_IS_VALID_CELL probe
+SELECT {field_cols}, ST_ASWKB(H3_CELL_TO_BOUNDARY(sfgeomrawauto)), sfgeomrawauto|H3_INT_TO_STRING(sfgeomrawauto)
+FROM (SELECT {field_cols}, {geom} AS sfgeomrawauto FROM {table} WHERE {geom} IS NOT NULL)   -- after load-time H3_IS_VALID_CELL probe
 ```
 
 `index_geom_column = len(field_columns)` points to the first geometry column in the result.
@@ -118,7 +124,7 @@ When a layer is loaded from the browser, the user is prompted to select a primar
 3. If duplicates exist, show a warning dialog letting the user choose to proceed or skip
 4. H3 layers (data_type `"H3GEO"` or `"H3"`) skip PK selection entirely
 
-Without a valid PK, the provider falls back to `ROW_NUMBER() OVER (ORDER BY 1)` for feature IDs.
+Feature IDs are the 0-based fetch order, so no synthetic row number is selected when there is no valid PK (editing is unavailable without one).
 
 ## Capabilities
 

@@ -484,8 +484,8 @@ def get_srid_from_table_geo_column(
     """
     connection_manager: SFConnectionManager = SFConnectionManager.get_instance()
     query_srid = (
-        f'SELECT ANY_VALUE(ST_SRID({quote_identifier(geo_column_name)})) '  # nosec B608 - identifiers escaped via quote_identifier
-        f'FROM {quote_identifier(table_name)} WHERE {quote_identifier(geo_column_name)} IS NOT NULL'
+        f'SELECT ST_SRID({quote_identifier(geo_column_name)}) '  # nosec B608 - identifiers escaped via quote_identifier
+        f'FROM {quote_identifier(table_name)} WHERE {quote_identifier(geo_column_name)} IS NOT NULL LIMIT 1'
     )
     cur = connection_manager.execute_query(
         connection_name=context_information["connection_name"],
@@ -493,9 +493,9 @@ def get_srid_from_table_geo_column(
         context_information=context_information,
         op_tag=_op_tag("srid", context_information),
     )
-    srid = cur.fetchone()[0]
+    row = cur.fetchone()
     cur.close()
-    return srid
+    return row[0] if row else None
 
 
 def get_type_from_table_geo_column(
@@ -673,8 +673,8 @@ def get_srid_from_sql_query_geo_column(
 ) -> int:
     connection_manager: SFConnectionManager = SFConnectionManager.get_instance()
     query_srid = (
-        f'SELECT ANY_VALUE(ST_SRID({quote_identifier(context_information["geo_column_name"])})) '  # nosec B608 - identifier escaped via quote_identifier; query wrapped in subquery
-        f'FROM ({query}) WHERE {quote_identifier(context_information["geo_column_name"])} IS NOT NULL'
+        f'SELECT ST_SRID({quote_identifier(context_information["geo_column_name"])}) '  # nosec B608 - identifier escaped via quote_identifier; query wrapped in subquery
+        f'FROM ({query}) WHERE {quote_identifier(context_information["geo_column_name"])} IS NOT NULL LIMIT 1'
     )
     cur = connection_manager.execute_query(
         connection_name=context_information["connection_name"],
@@ -682,9 +682,9 @@ def get_srid_from_sql_query_geo_column(
         context_information=context_information,
         op_tag=_op_tag("srid", context_information),
     )
-    srid = cur.fetchone()[0]
+    row = cur.fetchone()
     cur.close()
-    return srid
+    return row[0] if row else None
 
 
 def get_type_from_query_geo_column(
@@ -1121,44 +1121,63 @@ def _edit_op_tag(context_information: dict) -> str:
     return _op_tag("edit", context_information, kind="dml")
 
 
-def update_table_feature(
+# Rows per statement for batched edits; keeps each statement well below
+# Snowflake's SQL text size limit even with large WKT geometries.
+EDIT_BATCH_ROWS = 500
+
+_GEO_CAST = {"GEOGRAPHY": "::GEOGRAPHY", "GEOMETRY": "::GEOMETRY"}
+
+
+def _values_rows(row_count: int, width: int) -> str:
+    row = "(" + ", ".join(["%s"] * width) + ")"
+    return ", ".join([row] * row_count)
+
+
+def update_table_geometries(
     context_information: dict,
+    rows: typing.List[tuple],
+    geo_column_type: typing.Optional[str] = None,
 ) -> bool:
-    """Updates a specific feature's geometry in a Snowflake table.
+    """Updates the geometry of many rows with one UPDATE ... FROM VALUES per chunk.
 
     Args:
         context_information: Dict with keys: table_name, column_geom,
-            primary_key_name, geometry_wkt, primary_key_value, connection_name.
+            primary_key_name, connection_name.
+        rows: ``(geometry_wkt, primary_key_value)`` tuples.
+        geo_column_type: ``GEOGRAPHY`` or ``GEOMETRY`` (cast applied to the WKT).
 
     Returns:
         True on success, False on error.
     """
     try:
         connection_manager: SFConnectionManager = SFConnectionManager.get_instance()
-        update_sql = (
-            f"UPDATE {quote_identifier(context_information['table_name'])} "  # nosec B608 - identifiers escaped via quote_identifier; values bound as params
-            f"SET {quote_identifier(context_information['column_geom'])} = %s "
-            f"WHERE {quote_identifier(context_information['primary_key_name'])} = %s"
-        )
-
-        params = (
-            context_information["geometry_wkt"],
-            context_information["primary_key_value"],
-        )
-
-        cur = connection_manager.execute_query_with_params(
-            connection_name=context_information["connection_name"],
-            query=update_sql,
-            params=params,
-            context_information=context_information,
-            op_tag=_edit_op_tag(context_information),
-        )
-
-        cur.close()
+        table = quote_identifier(context_information["table_name"])
+        geom = quote_identifier(context_information["column_geom"])
+        pk = quote_identifier(context_information["primary_key_name"])
+        cast = _GEO_CAST.get(geo_column_type or "", "")
+        for start in range(0, len(rows), EDIT_BATCH_ROWS):
+            chunk = rows[start:start + EDIT_BATCH_ROWS]
+            update_sql = (
+                f"UPDATE {table} SET {geom} = v.g{cast} "  # nosec B608 - identifiers escaped via quote_identifier; cast from a fixed mapping; values bound as params
+                f"FROM (SELECT column1 AS pk, column2 AS g "
+                f"FROM VALUES {_values_rows(len(chunk), 2)}) v "
+                f"WHERE {table}.{pk} = v.pk"
+            )
+            params = tuple(
+                value for wkt, pk_value in chunk for value in (pk_value, wkt)
+            )
+            cur = connection_manager.execute_query_with_params(
+                connection_name=context_information["connection_name"],
+                query=update_sql,
+                params=params,
+                context_information=context_information,
+                op_tag=_edit_op_tag(context_information),
+            )
+            cur.close()
         return True
     except Exception as e:
         QgsMessageLog.logMessage(
-            f"update_table_feature failed: {e}",
+            f"update_table_geometries failed: {e}",
             "Snowflake Plugin",
             Qgis.MessageLevel.Warning,
         )
@@ -1167,29 +1186,48 @@ def update_table_feature(
 
 def update_table_attributes(
     context_information: dict,
-    set_clauses: typing.List[str],
-    params: tuple,
+    column_names: typing.List[str],
+    rows: typing.List[tuple],
 ) -> typing.Optional[str]:
-    """Updates attribute columns for a single row identified by primary key.
+    """Updates the same attribute columns of many rows (identified by primary
+    key) with one UPDATE ... FROM VALUES per chunk.
+
+    Args:
+        context_information: Dict with keys: table_name, primary_key_name,
+            connection_name.
+        column_names: Columns to set.
+        rows: ``(primary_key_value, value_for_each_column...)`` tuples.
 
     Returns None on success, or an error message string on failure.
     """
     try:
         connection_manager: SFConnectionManager = SFConnectionManager.get_instance()
-        sql = (
-            f"UPDATE {quote_identifier(context_information['table_name'])} "  # nosec B608 - identifiers escaped via quote_identifier; set_clauses built from quoted identifiers; values bound as params
-            f"SET {', '.join(set_clauses)} "
-            f"WHERE {quote_identifier(context_information['primary_key_name'])} = %s"
+        table = quote_identifier(context_information["table_name"])
+        pk = quote_identifier(context_information["primary_key_name"])
+        set_clause = ", ".join(
+            f"{quote_identifier(name)} = v.c{i}"
+            for i, name in enumerate(column_names)
         )
-
-        cur = connection_manager.execute_query_with_params(
-            connection_name=context_information["connection_name"],
-            query=sql,
-            params=params,
-            context_information=context_information,
-            op_tag=_edit_op_tag(context_information),
+        aliases = ", ".join(
+            f"column{i + 2} AS c{i}" for i in range(len(column_names))
         )
-        cur.close()
+        width = len(column_names) + 1
+        for start in range(0, len(rows), EDIT_BATCH_ROWS):
+            chunk = rows[start:start + EDIT_BATCH_ROWS]
+            sql = (
+                f"UPDATE {table} SET {set_clause} "  # nosec B608 - identifiers escaped via quote_identifier; aliases are fixed c<N> names; values bound as params
+                f"FROM (SELECT column1 AS pk, {aliases} "
+                f"FROM VALUES {_values_rows(len(chunk), width)}) v "
+                f"WHERE {table}.{pk} = v.pk"
+            )
+            cur = connection_manager.execute_query_with_params(
+                connection_name=context_information["connection_name"],
+                query=sql,
+                params=tuple(value for row in chunk for value in row),
+                context_information=context_information,
+                op_tag=_edit_op_tag(context_information),
+            )
+            cur.close()
         return None
     except Exception as e:
         msg = f"UPDATE failed: {e}"
@@ -1197,12 +1235,12 @@ def update_table_attributes(
         return msg
 
 
-def insert_table_feature(
+def insert_table_features(
     context_information: dict,
     column_names: typing.List[str],
-    params: tuple,
+    rows: typing.List[tuple],
 ) -> typing.Optional[str]:
-    """Inserts a single row into a Snowflake table.
+    """Inserts many rows into a Snowflake table with one batched INSERT.
 
     Returns None on success, or an error message string on failure.
     """
@@ -1215,10 +1253,10 @@ def insert_table_feature(
             f"({cols}) VALUES ({placeholders})"
         )
 
-        cur = connection_manager.execute_query_with_params(
+        cur = connection_manager.execute_many_with_params(
             connection_name=context_information["connection_name"],
             query=sql,
-            params=params,
+            params_seq=rows,
             context_information=context_information,
             op_tag=_edit_op_tag(context_information),
         )

@@ -18,8 +18,10 @@ the Python bindings, so we cannot subclass it; the ``QgsExpression`` AST node
 API used here is the supported PyQGIS surface.
 """
 
+import datetime
 from typing import Optional
 
+import qgis.core as _qgis_core
 from qgis.core import (
     QgsExpression,
     QgsExpressionNodeBinaryOperator,
@@ -31,6 +33,10 @@ from qgis.core import (
 )
 
 from .sql import quote_identifier, quote_literal
+
+# Resolved defensively: older QGIS builds may not expose these node classes.
+_NodeFunction = getattr(_qgis_core, "QgsExpressionNodeFunction", None)
+_NodeBetween = getattr(_qgis_core, "QgsExpressionNodeBetweenOperator", None)
 
 
 def _resolve_enum(owner, nested_name: str, member: str):
@@ -137,6 +143,119 @@ def _compile_in(node, fields: QgsFields) -> Optional[str]:
     return f"({left} {keyword} ({', '.join(compiled_members)}))"
 
 
+def _numeric_literal(node):
+    """Return the int/float value of a numeric literal node, else ``None``."""
+    if not isinstance(node, QgsExpressionNodeLiteral):
+        return None
+    value = node.value()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _integer_literal(node) -> Optional[int]:
+    value = _numeric_literal(node)
+    if value is None or value != int(value):
+        return None
+    return int(value)
+
+
+def _string_literal(node) -> Optional[str]:
+    if not isinstance(node, QgsExpressionNodeLiteral):
+        return None
+    value = node.value()
+    return value if isinstance(value, str) else None
+
+
+def _single_string_arg(args) -> Optional[str]:
+    """First arg as a string literal; QGIS pads the optional format/locale
+    parameters with NULL literals, which are accepted, anything else is not."""
+    if not args or any(
+        not isinstance(a, QgsExpressionNodeLiteral) or a.value() is not None
+        for a in args[1:]
+    ):
+        return None
+    return _string_literal(args[0])
+
+
+def _compile_make_datetime(args) -> Optional[str]:
+    if len(args) != 6:
+        return None
+    parts = [_integer_literal(a) for a in args[:5]]
+    seconds = _numeric_literal(args[5])
+    if seconds is None or any(p is None for p in parts):
+        return None
+    whole, nanos = divmod(int(round(seconds * 1_000_000_000)), 1_000_000_000)
+    year, month, day, hour, minute = parts
+    return (
+        f"TIMESTAMP_NTZ_FROM_PARTS({year}, {month}, {day}, {hour}, {minute}, "
+        f"{whole}, {nanos})"
+    )
+
+
+def _compile_make_date(args) -> Optional[str]:
+    if len(args) != 3:
+        return None
+    parts = [_integer_literal(a) for a in args]
+    if any(p is None for p in parts):
+        return None
+    return f"DATE_FROM_PARTS({parts[0]}, {parts[1]}, {parts[2]})"
+
+
+def _compile_to_datetime(args) -> Optional[str]:
+    text = _single_string_arg(args)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return None
+    return f"{quote_literal(parsed.isoformat(sep=' '))}::TIMESTAMP_NTZ"
+
+
+def _compile_to_date(args) -> Optional[str]:
+    text = _single_string_arg(args)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.date.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return f"{quote_literal(parsed.isoformat())}::DATE"
+
+
+# Only temporal constructors with literal arguments compile; keyed by the QGIS
+# function name and matched against the node's function index.
+_FUNCTION_COMPILERS = {
+    "make_datetime": _compile_make_datetime,
+    "make_date": _compile_make_date,
+    "to_datetime": _compile_to_datetime,
+    "to_date": _compile_to_date,
+}
+
+
+def _compile_function(node) -> Optional[str]:
+    fn_index = node.fnIndex()
+    for name, compiler in _FUNCTION_COMPILERS.items():
+        if fn_index == QgsExpression.functionIndex(name):
+            args_node = node.args()
+            args = args_node.list() if args_node is not None else []
+            return compiler(args)
+    return None
+
+
+def _compile_between(node, fields: QgsFields) -> Optional[str]:
+    value = _compile_node(node.node(), fields)
+    low = _compile_node(node.lowerBound(), fields)
+    high = _compile_node(node.higherBound(), fields)
+    if value is None or low is None or high is None:
+        return None
+    keyword = "NOT BETWEEN" if node.negate() else "BETWEEN"
+    return f"({value} {keyword} {low} AND {high})"
+
+
 def _compile_node(node, fields: QgsFields) -> Optional[str]:
     if node is None:
         return None
@@ -150,7 +269,11 @@ def _compile_node(node, fields: QgsFields) -> Optional[str]:
         return _compile_binary(node, fields)
     if isinstance(node, QgsExpressionNodeInOperator):
         return _compile_in(node, fields)
-    # Functions, CASE/condition, BETWEEN, index operators, etc. are refused.
+    if _NodeFunction is not None and isinstance(node, _NodeFunction):
+        return _compile_function(node)
+    if _NodeBetween is not None and isinstance(node, _NodeBetween):
+        return _compile_between(node, fields)
+    # Other functions, CASE/condition, index operators, etc. are refused.
     return None
 
 

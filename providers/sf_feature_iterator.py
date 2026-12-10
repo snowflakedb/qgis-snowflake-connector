@@ -9,7 +9,7 @@ from qgis.PyQt.QtCore import QDate, QDateTime, QMetaType, QTime
 
 # PyQGIS
 from ..helpers.limits import limit_size_for_type
-from ..helpers.sql import quote_identifier, quote_literal
+from ..helpers.sql import quote_identifier
 from ..helpers.expression_compiler import compile_expression_to_sql
 from ..managers.sf_connection_manager import build_op_tag
 from ..providers.sf_feature_source import SFFeatureSource
@@ -23,7 +23,7 @@ from qgis.core import (
     QgsMessageLog,
     Qgis,
 )
-from ..helpers.mappings import mapping_multi_single_to_geometry_type
+from ..helpers.mappings import mapping_geometry_type_to_dimension
 
 
 def _rect_is_valid_lonlat(rect) -> bool:
@@ -63,6 +63,21 @@ def _should_use_h3_coverage(rect, resolution) -> bool:
     if res <= 11:
         return area <= 0.25
     return area <= 0.05
+
+
+def _is_geometry_collection_wkb(wkb) -> bool:
+    """True when ``wkb`` (ISO/EWKB bytes) is a GeometryCollection.
+
+    The layer type filter is ``ST_DIMENSION(geom) = n``, which also accepts
+    collections whose largest member has that dimension; those do not belong
+    to a single-type layer, so the iterator skips them client side.
+    """
+    if not wkb or len(wkb) < 5:
+        return False
+    byteorder = "little" if wkb[0] == 1 else "big"
+    geom_type = int.from_bytes(wkb[1:5], byteorder)
+    # Strip EWKB flag bits, then ISO Z/M/ZM offsets (1000/2000/3000).
+    return (geom_type & 0x0FFFFFFF) % 1000 == 7
 
 
 def _h3_viewport_predicate(quoted_geom: str, filter_rect, provider) -> str:
@@ -406,49 +421,48 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
             )
             self._extent_limit_n = None
 
-            # build the complete where clause
-            where_clause = ""
-            if where_clause_list:
-                where_clause = f"where {where_clause_list[0]}"
-                if len(where_clause_list) > 1:
-                    for clause in where_clause_list[1:]:
-                        where_clause += f" and {clause}"
+            # Raw rows: attribute columns plus the untouched geometry column
+            # (aliased so an H3 column that is also an attribute does not
+            # collide). Every filter runs here, on the table columns. The
+            # SAMPLE / LIMIT below then trims these raw rows BEFORE the
+            # ST_ASWKB / H3 boundary projections are evaluated, so geometry
+            # functions only run on the rows actually returned.
+            raw_geom_alias = "sfgeomrawauto"
+            project_geometry = has_geometry and not self._request_no_geometry
 
-            # Geometry projection. For H3 (NUMBER/TEXT) the layer renders the
-            # cell boundary, so the WKB comes from H3_CELL_TO_BOUNDARY and the
-            # raw cell id/value follows it; otherwise it is a single ST_ASWKB.
+            # Geometry projection on top of the (sampled) raw rows. For H3
+            # (NUMBER/TEXT) the layer renders the cell boundary, so the WKB
+            # comes from H3_CELL_TO_BOUNDARY and the raw cell id/value follows
+            # it; otherwise it is a single ST_ASWKB.
             geom_select_parts = []
-            if has_geometry and not self._request_no_geometry:
+            if project_geometry:
                 if self._provider._geo_column_type == "TEXT":
                     geom_select_parts = [
-                        f"ST_ASWKB(H3_CELL_TO_BOUNDARY({quoted_geom}))",
-                        f"{quoted_geom}",
+                        f"ST_ASWKB(H3_CELL_TO_BOUNDARY({raw_geom_alias}))",
+                        raw_geom_alias,
                     ]
                 elif self._provider._geo_column_type == "NUMBER":
                     geom_select_parts = [
-                        f"ST_ASWKB(H3_CELL_TO_BOUNDARY({quoted_geom}))",
-                        f"H3_INT_TO_STRING({quoted_geom})",
+                        f"ST_ASWKB(H3_CELL_TO_BOUNDARY({raw_geom_alias}))",
+                        f"H3_INT_TO_STRING({raw_geom_alias})",
                     ]
                 else:
-                    geom_select_parts = [f"ST_ASWKB({quoted_geom})"]
+                    geom_select_parts = [f"ST_ASWKB({raw_geom_alias})"]
 
             # SNOW-4134145 follow-up: the declared primary key is already part of
-            # the attribute projection, so re-selecting it here produced a
-            # duplicate output column and made an outer ``WHERE <pk>`` (the
-            # subset-string / filter-expression pushdown) fail with "ambiguous
-            # column name". Only a key-less layer needs a synthetic row column;
-            # feature ids themselves remain fetch-order positions regardless.
-            index_select_parts = []
-            if self._provider.primary_key() == "":
-                index_select_parts = [
-                    "ROW_NUMBER() OVER (order by 1) as sfindexsfrownumberauto"
-                ]
-
-            inner_select = ", ".join(
-                [quote_identifier(n) for n in list_field_names]
-                + geom_select_parts
-                + index_select_parts
+            # the attribute projection, so it is never re-selected (a duplicate
+            # output column makes an outer ``WHERE <pk>`` ambiguous). Feature
+            # ids are fetch-order positions, so no synthetic row number is
+            # needed either (it forced a global window before LIMIT/SAMPLE).
+            quoted_fields = [quote_identifier(n) for n in list_field_names]
+            raw_select = ", ".join(
+                quoted_fields
+                + ([f"{quoted_geom} as {raw_geom_alias}"] if project_geometry else [])
             )
+
+            # Rows whose geometry is a GeometryCollection are skipped client
+            # side, since ST_DIMENSION cannot exclude them (see fetchFeature).
+            self._skip_geometry_collections = False
 
             if has_geometry:
                 if self._provider._geo_column_type in ["NUMBER", "TEXT"]:
@@ -462,59 +476,67 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                     self._provider._geometry_type or ""
                 ).strip():
                     # Single-geometry-family layers (and incomplete URIs with a
-                    # blank geometry_type) need only a NULL check — never IN ('').
+                    # blank geometry_type) need only a NULL check.
                     filter_geo_type = f"{quoted_geom} IS NOT NULL"
                 else:
-                    mapped_type = mapping_multi_single_to_geometry_type.get(
+                    # Same predicate featureCount()/extent() use (ST_DIMENSION
+                    # for the known families).
+                    filter_geo_type = self._provider._geometry_type_filter()
+                    self._skip_geometry_collections = (
                         self._provider._geometry_type
+                        in mapping_geometry_type_to_dimension
                     )
-                    filter_geo_type = (
-                        f"ST_ASGEOJSON({quoted_geom}):type::string IN ("
-                        f"{quote_literal(self._provider._geometry_type)}"
-                    )  # nosec B608 - geometry_type escaped via quote_literal
-                    if mapped_type is not None:
-                        filter_geo_type += f", {quote_literal(mapped_type)}"
-                    filter_geo_type += ")"
 
-                base_query = (
-                    "select * from ("  # nosec B608 - from_clause pre-quoted; fragments built from quoted identifiers and validated fragments
-                    f"select {inner_select} "
-                    f"from {self._provider._from_clause} where {filter_geo_type} {filter_geom_clause}) "
-                    f"{where_clause}"
+                raw_where = f"{filter_geo_type} {filter_geom_clause}"
+                for clause in where_clause_list:
+                    raw_where += f" and ({clause})"
+                raw_query = (
+                    f"select {raw_select} "  # nosec B608 - from_clause pre-quoted; fragments built from quoted identifiers and validated fragments
+                    f"from {self._provider._from_clause} where {raw_where}"
                 )
             else:
                 # Attribute-only table (#105): no ST_* projection or type filter.
-                base_query = (
-                    "select * from ("  # nosec B608 - from_clause pre-quoted; attribute names quoted via quote_identifier
-                    f"select {inner_select} "
-                    f"from {self._provider._from_clause}) "
-                    f"{where_clause}"
+                raw_query = (
+                    f"select {raw_select} "  # nosec B608 - from_clause pre-quoted; attribute names quoted via quote_identifier
+                    f"from {self._provider._from_clause}"
                 )
+                if where_clause_list:
+                    raw_query += " where " + " and ".join(
+                        f"({clause})" for clause in where_clause_list
+                    )
 
             geo_type_for_limit = self._provider._geo_column_type or ""
             if self._use_extent_style_fetch:
-                # Viewport fetch: ST_INTERSECTS is already in base_query.
+                # Viewport fetch: ST_INTERSECTS is already in raw_query.
                 # Live extent_mode uses LIMIT; limited (sampled) layers use
                 # SAMPLE so the visible extent gets a random subset (#135).
                 limit_n = limit_size_for_type(geo_type_for_limit)
                 self._extent_limit_n = int(limit_n)
                 if self._extent_mode:
-                    self.final_query = (
-                        f"select * from ({base_query}) LIMIT {int(limit_n)}"  # nosec B608 - base_query uses quoted identifiers; limit_n is an int
+                    trimmed_query = (
+                        f"select * from ({raw_query}) LIMIT {int(limit_n)}"  # nosec B608 - raw_query uses quoted identifiers; limit_n is an int
                     )
                 else:
-                    self.final_query = (
-                        f"select * from ({base_query}) SAMPLE ({int(limit_n)} ROWS)"  # nosec B608 - base_query uses quoted identifiers; limit_n is an int
+                    trimmed_query = (
+                        f"select * from ({raw_query}) SAMPLE ({int(limit_n)} ROWS)"  # nosec B608 - raw_query uses quoted identifiers; limit_n is an int
                     )
             elif self._provider._is_limited_unordered:
                 # A7: whole-table SAMPLE when there is no canvas filterRect
                 # (attribute table, or no map extent available).
                 sample_n = limit_size_for_type(geo_type_for_limit)
-                self.final_query = (
-                    f"select * from ({base_query}) SAMPLE ({sample_n} ROWS)"  # nosec B608 - base_query is built from quoted identifiers / validated fragments; sample_n is an int
+                trimmed_query = (
+                    f"select * from ({raw_query}) SAMPLE ({sample_n} ROWS)"  # nosec B608 - raw_query is built from quoted identifiers / validated fragments; sample_n is an int
                 )
             else:
-                self.final_query = base_query
+                trimmed_query = raw_query
+
+            if geom_select_parts:
+                self.final_query = (
+                    f"select {', '.join(quoted_fields + geom_select_parts)} "  # nosec B608 - quoted identifiers and fixed geometry functions
+                    f"from ({trimmed_query})"
+                )
+            else:
+                self.final_query = trimmed_query
 
             self._result = self._provider.connection_manager.execute_query(
                 connection_name=self._provider._connection_name,
@@ -692,6 +714,22 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 next_result = (
                     self._cursor_batch_rows.pop(0) if self._cursor_batch_rows else None
                 )
+                if (
+                    getattr(self, "_skip_geometry_collections", False)
+                    and not self._request_no_geometry
+                ):
+                    while next_result and _is_geometry_collection_wkb(
+                        next_result[self.index_geom_column]
+                    ):
+                        if not self._cursor_batch_rows:
+                            self._cursor_batch_rows = self._result.fetchmany(
+                                self._fetch_batch_size
+                            )
+                        next_result = (
+                            self._cursor_batch_rows.pop(0)
+                            if self._cursor_batch_rows
+                            else None
+                        )
 
                 if not next_result or not self._provider.isValid():
                     f.setValid(False)

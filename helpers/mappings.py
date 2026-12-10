@@ -58,6 +58,18 @@ mapping_multi_single_to_geometry_type = {
     "MultiPolygon": "Polygon",
 }
 
+# ST_DIMENSION of each single/multi geometry family (0=points, 1=lines,
+# 2=polygons). Used instead of parsing every geometry as GeoJSON to filter a
+# mixed GEOGRAPHY/GEOMETRY column down to one layer type.
+mapping_geometry_type_to_dimension = {
+    "Point": 0,
+    "MultiPoint": 0,
+    "LineString": 1,
+    "MultiLineString": 1,
+    "Polygon": 2,
+    "MultiPolygon": 2,
+}
+
 mapping_snowflake_qgis_geometry = {
     "LineString": QgsWkbTypes.Type.LineString,
     "MultiLineString": QgsWkbTypes.Type.MultiLineString,

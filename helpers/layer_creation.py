@@ -321,8 +321,9 @@ def get_srid_from_table(
     schema_name = table_information["schema"]
     table_name = table_information["table"]
     qre = (
-        f"SELECT ANY_VALUE(ST_SRID({quote_identifier(column_name)})) "  # nosec B608 - identifiers escaped via quote_identifier/qualified_table_name
-        f"FROM {qualified_table_name(data_base_name, schema_name, table_name)}"
+        f"SELECT ST_SRID({quote_identifier(column_name)}) "  # nosec B608 - identifiers escaped via quote_identifier/qualified_table_name
+        f"FROM {qualified_table_name(data_base_name, schema_name, table_name)} "
+        f"WHERE {quote_identifier(column_name)} IS NOT NULL LIMIT 1"
     )
     cur_srid = sf_data_provider.execute_query(
         query=qre,
@@ -331,7 +332,7 @@ def get_srid_from_table(
         op_tag=build_op_tag("layer_create", connection_name=connection_name),
     )
 
-    srid = cur_srid.fetchone()[0]
+    row = cur_srid.fetchone()
     cur_srid.close()
 
-    return srid
+    return row[0] if row else None

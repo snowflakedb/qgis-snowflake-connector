@@ -93,6 +93,15 @@ Remaining follow-ups (temp-table fallback, UX polish) are tracked in [`issue-136
 
 Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly; bbox extents match the column CRS; dialog and Processing share the four predicates.
 
+### Pushdown round 2 (temporal filters, bulk export, slimmer fetch, edits)
+1. **Temporal filter:** on a Snowflake layer with a datetime column, enable layer temporal properties (feature date/time from field) and run the temporal controller animation. In Snowflake query history, confirm each frame's query has `TIMESTAMP_NTZ_FROM_PARTS(...)` in the WHERE clause (not an unfiltered fetch).
+2. **Bulk export:** export a ~100k-feature layer with Export to Snowflake into a GEOGRAPHY target and again into a GEOMETRY (non-4326) target. Compare duration with the previous build and confirm `Rows Inserted` equals the source feature count. In query history expect one `PUT`, one `COPY INTO` and one `REMOVE`; run `LIST @~/qgis_export/` afterwards and confirm it is empty. Include a layer with NULL attributes, dates/datetimes, booleans and a VARIANT column.
+3. **Export fallback / cancel:** cancel an export while rows are being written and confirm nothing was inserted. Optionally block the PUT (e.g. restricted network) and confirm the log shows the fallback to INSERT and the export still completes.
+4. **Capped layer query profile:** open a large table that is capped (sampled) in QGIS and, in the Snowflake Query Profile of the feature fetch, confirm `ST_ASWKB` / H3 boundary functions run on about N rows (the cap), not on the full table. Confirm no `ROW_NUMBER` appears in the query text.
+5. **Mixed geometry types:** on a GEOGRAPHY column that mixes points and polygons, confirm each per-type layer shows only its own features and the count matches the layer.
+6. **Min/max pushdown:** apply a graduated renderer on a numeric field and a layer with a definition query; confirm the classification runs `SELECT MIN(...)` / `SELECT MAX(...)` (with the definition query's WHERE) rather than scanning all features.
+7. **Edits round trip (PK table):** add several features, change geometries of several features, change attributes of several features (some with the same columns, some different), delete a few. Confirm one batched statement per kind in query history and that the data matches in Snowflake after save.
+
 ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
 
 - #106 dynamic map-driven query pushdown
