@@ -99,6 +99,9 @@ class QGISSnowflakeConnectorPlugin(object):
         self.toolbar = None
         self.menu = None
         self.actions = []
+        self.agent_action = None
+        self.agent_dock = None
+        self.mine_map_actions = []
 
     def initProcessing(self):
         self.provider = QGISSnowflakeConnectorProvider()
@@ -279,10 +282,94 @@ class QGISSnowflakeConnectorPlugin(object):
             "Show the Mine grids section in the connection dialog "
             "(maps a GEOMETRY SRID such as 0 to a local Cartesian CRS)."
         )
-        grid_action.toggled.connect(local_grid_crs.set_enabled)
+        grid_action.toggled.connect(self._on_mine_grids_toggled)
         self.menu.addSeparator()
         self.menu.addAction(grid_action)
+
+        # Agent dock: only offered while mine grids are enabled.
+        self.agent_action = QAction(
+            QIcon(os.path.join(_TOOLBAR_ICONS_DIR, "agent.svg")),
+            "Snowflake Agent...",
+            self.iface.mainWindow(),
+        )
+        self.agent_action.setToolTip(
+            "Ask a Snowflake Cortex Agent and add its verified SQL results to the map"
+        )
+        self.agent_action.setVisible(local_grid_crs.is_enabled())
+        self.agent_action.triggered.connect(self.on_toggle_agent_dock)
+        self.toolbar.addAction(self.agent_action)
+        self.menu.addAction(self.agent_action)
+        self.actions.append(self.agent_action)
+
+        # Mine-map presentation (styles, atlas PDFs, templates): menu only.
+        for title, tooltip, handler_name in (
+            (
+                "Apply mine-map style...",
+                "Apply a bundled over/under-drill, roads, equipment or topo style",
+                "apply_mine_map_style",
+            ),
+            (
+                "Export blast atlas PDF...",
+                "Export one PDF per blast id from the Drill and Blast atlas layout",
+                "export_blast_atlas",
+            ),
+            (
+                "New mine map from template...",
+                "Start a new Drill and Blast project from the bundled template",
+                "new_mine_map_from_template",
+            ),
+        ):
+            action = QAction(title, self.iface.mainWindow())
+            action.setToolTip(tooltip)
+            action.setVisible(local_grid_crs.is_enabled())
+            action.triggered.connect(
+                lambda _checked=False, name=handler_name: self._run_mine_map_action(
+                    name
+                )
+            )
+            self.menu.addAction(action)
+            self.actions.append(action)
+            self.mine_map_actions.append(action)
+
+        try:
+            from .local_grid.imagery.path_resolver import register_path_handlers
+
+            register_path_handlers()
+        except Exception as e:  # nosec B110 - imagery path hooks are optional at init
+            QgsMessageLog.logMessage(
+                f"Imagery path handlers not registered: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+
         QgsProject.instance().layersAdded.connect(self._on_layers_added)
+
+    def _on_mine_grids_toggled(self, enabled: bool) -> None:
+        local_grid_crs.set_enabled(enabled)
+        self.agent_action.setVisible(enabled)
+        for action in self.mine_map_actions:
+            action.setVisible(enabled)
+        if not enabled and self.agent_dock is not None:
+            self.agent_dock.hide()
+
+    def _run_mine_map_action(self, handler_name: str) -> None:
+        from .local_grid import mine_maps_ui
+
+        getattr(mine_maps_ui, handler_name)(self.iface)
+
+    def on_toggle_agent_dock(self):
+        from qgis.PyQt.QtCore import Qt
+
+        if self.agent_dock is None:
+            from .local_grid.agent.dock import SFAgentDock
+
+            self.agent_dock = SFAgentDock(self.iface.mainWindow())
+            self.iface.addDockWidget(
+                Qt.DockWidgetArea.RightDockWidgetArea, self.agent_dock
+            )
+            self.agent_dock.show()
+            return
+        self.agent_dock.setVisible(not self.agent_dock.isVisible())
 
     def _on_layers_added(self, layers):
         try:
@@ -458,11 +545,17 @@ class QGISSnowflakeConnectorPlugin(object):
                 QgsProject.instance().layersAdded.disconnect(self._on_layers_added)
             except (TypeError, RuntimeError):  # not connected
                 pass
+            if self.agent_dock is not None:
+                self.agent_dock.cancel_tasks()
+                self.iface.removeDockWidget(self.agent_dock)
+                self.agent_dock.deleteLater()
+                self.agent_dock = None
             for action in self.actions:
                 self.iface.removePluginMenu("Snowflake", action)
                 if self.toolbar is not None:
                     self.toolbar.removeAction(action)
             self.actions = []
+            self.mine_map_actions = []
             if self.menu is not None:
                 self.iface.pluginMenu().removeAction(self.menu.menuAction())
                 self.menu = None

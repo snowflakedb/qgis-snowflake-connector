@@ -3,6 +3,7 @@ from qgis.core import QgsProviderMetadata
 
 from ..helpers.utils import decodeUri as du
 from ..helpers.utils import connection_uri_token, encode_uri_filter_value
+from ..local_grid.large_data.window import encode_window, parse_window
 
 from .sf_vector_data_provider import SFVectorDataProvider
 
@@ -60,4 +61,7 @@ class SFMetadataProvider(QgsProviderMetadata):
         filter_expr = parts.get("filter") or ""
         if filter_expr:
             uri += f" filter={encode_uri_filter_value(filter_expr)}"
+        window = parse_window(parts.get("window"))
+        if window:
+            uri += f" window={encode_window(window)}"
         return uri

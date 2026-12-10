@@ -74,6 +74,10 @@ Layer **Filter / Query Builder** expressions are stored in the URI as a `filter=
 - **Map brief (Cortex)…** — four-section brief of the current map view via a multimodal Cortex model (default `claude-3-5-sonnet`). The canvas PNG is sent as binary `TO_FILE` input (no stage required). You can ask follow-ups on the same capture, insert into a print layout label, or append to project notes.
 - Model dropdowns in both dialogs are filled from `SHOW CORTEX BASE MODELS` for the connected role (with a static fallback if discovery fails).
 
+
+## Mine grids and site imagery (optional)
+Enable **Plugins → Snowflake → Enable mine grids (local grid)** to show the Mine grids section in the connection dialog (map a GEOMETRY SRID such as 0 to an engineering CRS), the **Snowflake Agent…** dock, large-table window/bins/cache options, and a Browser **Imagery** node for local/COG, ArcGIS, or Snowflake-stage underlays. Menu actions add bundled over/under-drill, roads, equipment and topo styles, a one-PDF-per-blast atlas export, and a Drill and Blast project template (see `doc/mine-map-templates.md`). See `doc/manual-qa-runbook.md` (Mine maps) and `doc/imagery-stage-setup.sql`.
+
 ## Query telemetry (QUERY_TAG)
 Every plugin SQL statement and Cortex `AI_COMPLETE` call sets a structured Snowflake session `QUERY_TAG` (JSON). Tags appear on rows in `QUERY_HISTORY` / `ACCOUNT_USAGE.QUERY_HISTORY` so you can attribute warehouse time by operation, layer, and model—without a custom audit table.
 

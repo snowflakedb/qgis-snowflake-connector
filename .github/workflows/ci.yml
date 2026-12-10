@@ -55,6 +55,18 @@ jobs:
       - name: Run local grid (mine grid) tests
         run: python test/test_local_grid.py -v
 
+      - name: Run Snowflake Agent dock tests
+        run: python test/test_agent_dock.py -v
+
+      - name: Run large-data window / bins / cache tests
+        run: python test/test_large_data.py -v
+
+      - name: Run imagery underlay tests
+        run: python test/test_imagery.py -v
+
+      - name: Run mine-map styles, atlas and template tests
+        run: python test/test_mine_styles.py -v
+
       - name: Run repository precheck tests
         run: python test/test_precheck_repo.py -v
 

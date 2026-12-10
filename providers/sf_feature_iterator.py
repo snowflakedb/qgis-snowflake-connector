@@ -24,6 +24,7 @@ from qgis.core import (
     Qgis,
 )
 from ..helpers.mappings import mapping_multi_single_to_geometry_type
+from ..local_grid.large_data.window import encode_window, window_sql_clause
 
 
 def _rect_is_valid_lonlat(rect) -> bool:
@@ -299,6 +300,14 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 if filter_geom_clause != "":
                     filter_geom_clause = f"and {filter_geom_clause}"
 
+            # Mine maps: time window / equipment / survey date. Applied inside
+            # the inner query so it never depends on which columns are projected.
+            window_clause = (
+                window_sql_clause(getattr(self._provider, "_window", None))
+                if has_geometry
+                else ""
+            )
+
             # Viewport-style fetch: explicit extent_mode, or a limited layer
             # with a successful spatial pushdown for the canvas rectangle.
             self._use_extent_style_fetch = self._extent_mode or (
@@ -428,7 +437,7 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 base_query = (
                     "select * from ("  # nosec B608 - from_clause pre-quoted; fragments built from quoted identifiers and validated fragments
                     f"select {inner_select} "
-                    f"from {self._provider._from_clause} where {filter_geo_type} {filter_geom_clause}) "
+                    f"from {self._provider._from_clause} where {filter_geo_type} {filter_geom_clause}{window_clause}) "
                     f"{where_clause}"
                 )
             else:
@@ -513,9 +522,10 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                 dest_crs = crs.authid() or ""
         except Exception:
             dest_crs = ""
+        window = encode_window(getattr(self._provider, "_window", None) or {})
         return (
             f"{filter_rect.asWktPolygon()}|{subset}|{expression}|"
-            f"nog={int(no_geom)}|attrs={attrs}|crs={dest_crs}"
+            f"nog={int(no_geom)}|attrs={attrs}|crs={dest_crs}|win={window}"
         )
 
     def _publish_extent_cache_if_complete(self) -> None:

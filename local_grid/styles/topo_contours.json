@@ -1,0 +1,8 @@
+{
+  "id": "topo_contours",
+  "title": "Topo contours",
+  "kind": "contours",
+  "geometry": ["line"],
+  "field": "ELEVATION",
+  "description": "Thin brown contour lines with the elevation label placed along the line."
+}

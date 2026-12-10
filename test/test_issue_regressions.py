@@ -1424,6 +1424,8 @@ class TestUIBoundary(unittest.TestCase):
             "sf_spatial_filter_dialog.py",
             "sf_ask_dialog.py",
             "sf_map_brief_dialog.py",
+            "sf_window_dialog.py",
+            "sf_imagery_dialog.py",
         }
         for py_file in sorted(dialogs_dir.glob("*.py")):
             if py_file.name in skip:

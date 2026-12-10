@@ -93,6 +93,61 @@ Remaining follow-ups (temp-table fallback, UX polish) are tracked in [`issue-136
 
 Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly; bbox extents match the column CRS; dialog and Processing share the four predicates.
 
+### Mine maps batch 2 (Snowflake Agent dock, large GPS / topo data)
+Requires a Snowflake account with a Cortex Agent, a GEOMETRY table with SRID 0 (mine grid) and a timestamped GPS table (>1M rows). Enable mine grids on the connection first.
+
+**Agent dock**
+1. Toolbar/menu **Snowflake Agent...** is visible only when mine grids are enabled; the dock lists agents from `SHOW AGENTS`.
+2. Ask a question that returns SQL. Confirm each query card shows the SQL, query id, row count and, for large results, the truncation warning.
+3. **Add to map** on a card with `X`/`Y` columns: choose grid points, confirm the layer uses the mine-grid CRS and lines up with an existing SRID 0 layer. Repeat with `LON`/`LAT`: confirm the lat/lon warning is shown and the layer is WGS84.
+4. Confirm layers are loaded from re-running the SQL in Snowflake (query history shows a read-only `SELECT`), not from agent rows, and that one layer group is created per question.
+5. Ask a follow-up in the same thread, then **New conversation** and confirm the thread resets. Close QGIS mid-request; there must be no crash on unload.
+6. Ask for a map with a categorised / graduated / diverging style; confirm it is applied, and that an invalid style falls back to a single symbol.
+
+**Windows, bins, cache, topo** (right-click a table > **Add with extent mode** on a table with a timestamp column)
+7. Plain extent mode still works. For **Live window**, pick a 1 h window and optional equipment IDs: QUERY_HISTORY shows `>=`/`<` timestamp predicates plus the extent filter, and panning re-queries only that window.
+8. Try a full-day window: it must be refused with a message pointing to bins; nothing is queried.
+9. **Local cache**: load a 6 h window; a GeoPackage appears under the QGIS settings dir `snowflake_window_cache`, the layer has a Temporal Controller range and steps in time. Reopen the same window: no Snowflake query is issued.
+10. **Density bins**: a 7-day window loads a graduated bin layer from a single aggregate query.
+11. **Topo**: pick a survey date and elevation column; layer hides above the minimum scale, is simplified and labels show elevation.
+12. Save, close and reopen the project: window layers reload with the same window.
+
+**Z values (B0)**
+13. On a trial account, `SELECT ST_ASWKB(TO_GEOMETRY('LINESTRING Z (0 0 1, 10 10 5)'))`: if the WKB contains Z, `$geometry` keeps Z in QGIS (`z($geometry)` label). If Snowflake drops Z, use a Z attribute column and a `z`-based label instead. This cannot be verified without a live account.
+14. **Add to QGIS CRS list** (Mine Grids settings) registers the engineering CRS only on explicit click.
+
+Pass criteria: agent layers are always rebuilt from verified SQL; full-day loads are refused; window predicates are pushed to Snowflake; cached windows are reused without a query; mine-grid and lat/lon layers are never silently mixed.
+
+### Mine maps batch 3 (hardening + imagery)
+Builds on the batch 2 section above.
+
+**Hardening**
+1. On a GPS table with a timestamp column, choose **Plain map-extent loading** and confirm the warning appears; declining leaves nothing loaded. Prefer live/cache/bins.
+2. Ask two agent questions in one thread: layers stay in the same group. **Add to map** twice on the same query_id skips the duplicate; **Replace on map** removes the old layer.
+3. Cache a window, then re-open with **Re-fetch even if a local cache file exists** checked: QUERY_HISTORY shows a new query. Aged files under `snowflake_window_cache` are removed when the size/age cap is hit.
+4. Live window layers expose the timestamp to the Temporal Controller.
+5. GEOGRAPHY tables show cache/bins disabled with a reason; live window still works.
+
+**Imagery**
+6. With mine grids enabled, expand a connection → **Imagery** → **Add imagery…**. Add a local GeoTIFF/COG in the mine-grid SRID; confirm it lands in an Imagery group under vectors, the overview hint appears for plain GeoTIFF, and the Temporal Controller steps the acquisition date.
+7. Add an ArcGIS ImageServer/WMTS URL. If the service CRS is EPSG while the project is engineering, confirm the mismatch warning.
+8. Save and reopen the project: file/stage layers reload (stage items re-sign via `snowflake-imagery://`). Stage setup: [`imagery-stage-setup.sql`](imagery-stage-setup.sql). Mark Source C unverified if the trial account has no stage.
+
+Pass criteria: plain full-day loads need confirmation; follow-ups share a group; imagery renders under SRID-0 vectors and survives project reload for Sources A/B (and C when available).
+
+### Mine maps batch 4 (styles, blast atlas, templates)
+Builds on batches 1-3. Use a project with SRID 0 drill holes (with a numeric `DEVIATION`), blast polygons with a blast id field and, if available, imagery. Details: [`mine-map-templates.md`](mine-map-templates.md).
+
+1. With mine grids enabled, **Plugins → Snowflake** shows **Apply mine-map style...**, **Export blast atlas PDF...** and **New mine map from template...**; disabling mine grids hides all three.
+2. **Apply mine-map style...** on the drill-hole layer with *Over / under-drill*: default tolerance 1.0 shows a grey middle class between -1 and 1, red below and blue above. Change the tolerance to 2.5 and re-apply: the grey class is -2.5 to 2.5. Try a field that does not exist or a polygon layer: a clear message, layer unchanged.
+3. Apply *Roads by class*, *Equipment by type* and *Topo contours* to matching layers; confirm categories, distinct marker shapes and elevation labels along contour lines.
+4. Set the project CRS to the mine grid, then **Export blast atlas PDF...** with the blast layer, blast id field and an output folder: one `blast_<id>.pdf` per blast. Check the blast label, map extent, legend, scale bar units (project units, not metres by assumption) and the imagery label (lists visible layers of the Imagery group).
+5. Repeat with "Only blast ids" set to two ids: only two PDFs. Re-run after editing the layout: your layout edits are kept.
+6. **New mine map from template...**: pick a new path, the project opens with the Imagery, Drill and Blast and Site context groups and the atlas layout. Choosing an existing file is refused without overwriting it.
+7. Ask the agent for a diverging map whose `map_spec` has a numeric tolerance (if the agent returns one): the neutral grey band appears.
+
+Pass criteria: styles apply with an editable tolerance; atlas export writes one PDF per blast id; the template opens with mine grids enabled and never overwrites a file.
+
 ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
 
 - #106 dynamic map-driven query pushdown

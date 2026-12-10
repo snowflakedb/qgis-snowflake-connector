@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Dict
 
+from qgis.core import QgsApplication, QgsCoordinateReferenceSystem
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -57,6 +59,13 @@ class MineGridsWidget(QGroupBox):
         remove = QPushButton("Remove")
         remove.clicked.connect(self._remove_selected)
         buttons.addWidget(remove)
+        register = QPushButton("Add to QGIS CRS list")
+        register.setToolTip(
+            "Register the selected grid in QGIS's custom CRS list so it can be "
+            "picked as a project CRS. Nothing is registered unless you click this."
+        )
+        register.clicked.connect(self._register_selected)
+        buttons.addWidget(register)
         layout.addLayout(buttons)
 
     def add_template(self, unit_key: str) -> None:
@@ -74,6 +83,31 @@ class MineGridsWidget(QGroupBox):
         rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
         for row in rows:
             self.table.removeRow(row)
+
+    def _register_selected(self) -> None:
+        """Explicit action: add the selected row to QGIS's custom CRS list."""
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if len(rows) != 1:
+            QMessageBox.information(
+                self, "Mine grids", "Select exactly one row to add to the CRS list."
+            )
+            return
+        name = self._cell(rows[0], 1) or "Mine grid"
+        wkt = self._cell(rows[0], 2)
+        error, _unit = validate_mine_grid_wkt(wkt)
+        if error:
+            QMessageBox.warning(self, "Mine grids", error)
+            return
+        crs = QgsCoordinateReferenceSystem.fromWkt(wkt)
+        registry = QgsApplication.coordinateReferenceSystemRegistry()
+        if registry.addUserCrs(crs, name) < 0:
+            QMessageBox.warning(
+                self, "Mine grids", "QGIS could not add this CRS to its custom list."
+            )
+            return
+        QMessageBox.information(
+            self, "Mine grids", f"'{name}' was added to the QGIS custom CRS list."
+        )
 
     def load(self, grids: Dict[int, Dict[str, str]]) -> None:
         self.table.setRowCount(0)

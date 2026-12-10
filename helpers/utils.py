@@ -475,6 +475,9 @@ def decodeUri(uri: str) -> Dict[str, str]:
         # Layer definition query / Query Builder expression (#138). Value is
         # percent-encoded so spaces and ``=`` cannot break the key= tokenizer.
         "filter",
+        # Time-window / equipment / survey-date filter (mine maps). Percent-
+        # encoded JSON, decoded by local_grid.large_data.window.parse_window.
+        "window",
     ]
     matches = re.findall(
         f"({'|'.join(supported_keys)})=(.*?) *?(?={'|'.join(supported_keys)}=|$)",

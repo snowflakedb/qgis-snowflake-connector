@@ -39,6 +39,8 @@ from ..helpers.data_base import (
 
 from .sf_feature_source import SFFeatureSource
 
+from ..helpers.utils import decodeUri as du
+from ..local_grid.large_data.window import parse_window, validate_window
 from ..helpers.utils import (
     get_authentification_information,
     get_or_create_connection_authcfg,
@@ -94,6 +96,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         # expression text is persisted in the URI so project reopen can
         # recompile it safely.
         self._subset_expression_raw = None
+        self._window = {}
         self._load_all_rows = False
         self._extent_mode = False
         # Last map-extent fetch cache: same render rectangle + filter reuses
@@ -132,6 +135,21 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             self.setError(QgsError(message, "Snowflake"))
             self._is_valid = False
             return
+
+        # Mine maps: optional time-window / equipment / survey-date filter.
+        # An unbounded or over-long GPS window is refused rather than loaded.
+        self._window = parse_window(du(uri).get("window"))
+        if self._window:
+            window_error = validate_window(self._window)
+            if window_error:
+                message = f"Invalid layer window: {window_error}"
+                QgsMessageLog.logMessage(
+                    message, "Snowflake Plugin", Qgis.MessageLevel.Warning
+                )
+                self.pushError(message)
+                self.setError(QgsError(message, "Snowflake"))
+                self._is_valid = False
+                return
 
         if self._srid not in (None, ""):
             # Mine-grid mapping first, then EPSG:<srid>, else invalid CRS.
@@ -583,7 +601,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         "connection_name", "authcfg", "sql_query", "sql", "schema_name",
         "table_name", "srid", "geom_column", "geometry_type",
         "geo_column_type", "primary_key", "load_all_rows",
-        "single_geom_layer", "extent_mode", "filter",
+        "single_geom_layer", "extent_mode", "filter", "window",
     )
 
     @classmethod

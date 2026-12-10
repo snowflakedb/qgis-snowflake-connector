@@ -7,6 +7,9 @@ from ..helpers.data_base import (
     get_type_from_table_geo_column,
 )
 from ..helpers.map_zoom import zoom_canvas_to_layers
+from ..local_grid.large_data.topo_style import apply_topo_settings
+from ..local_grid.large_data.window import encode_window
+from ..sf_temporal_support import apply_temporal_field
 from ..managers.sf_connection_manager import SFConnectionManager
 from ..helpers.utils import connection_uri_token, ensure_auth_master_password
 from qgis.core import Qgis, QgsProject, QgsTask, QgsVectorLayer
@@ -25,6 +28,8 @@ class SFConvertColumnToLayerTask(QgsTask):
         load_all_rows: bool = False,
         extent_mode: bool = False,
         zoom_on_success: bool = True,
+        window: typing.Optional[dict] = None,
+        topo_settings: typing.Optional[dict] = None,
     ) -> None:
         """
         Initializes a SFConvertColumnToLayerTask object.
@@ -36,6 +41,10 @@ class SFConvertColumnToLayerTask(QgsTask):
                 instead of a random sample when it exceeds the row limit.
             extent_mode (bool): If True, the layer fetches only features inside
                 the current map extent on each render (#106).
+            window (dict): Optional time-window / equipment / survey-date
+                filter stored in the URI (mine maps).
+            topo_settings (dict): Optional topo-line layer settings (scale
+                visibility, simplification, elevation labels).
 
         Raises:
             Exception: If initialization fails.
@@ -51,6 +60,8 @@ class SFConvertColumnToLayerTask(QgsTask):
             self.primary_key = context_information["primary_key"]
             self.load_all_rows = load_all_rows
             self.extent_mode = extent_mode
+            self.window = window or {}
+            self.topo_settings = topo_settings or {}
             self.zoom_on_success = zoom_on_success
 
             self.path = path
@@ -131,6 +142,8 @@ class SFConvertColumnToLayerTask(QgsTask):
                     uri += " load_all_rows=1"
                 if self.extent_mode:
                     uri += " extent_mode=1"
+                if self.window:
+                    uri += f" window={encode_window(self.window)}"
                 # When the column has a single geometry family the layer covers
                 # every row, so featureCount()/extent() can skip the per-row
                 # geometry-type predicate and use a fast metadata COUNT(*).
@@ -194,6 +207,15 @@ class SFConvertColumnToLayerTask(QgsTask):
                     self.on_handle_finished.emit(self.path)
                     return
                 QgsProject.instance().addMapLayer(layer)
+                if self.window.get("time_column"):
+                    apply_temporal_field(
+                        layer,
+                        self.window["time_column"],
+                        self.window.get("start"),
+                        self.window.get("end"),
+                    )
+                if self.topo_settings:
+                    apply_topo_settings(layer, self.topo_settings)
                 added.append(layer)
             if not added:
                 self._push_message(
