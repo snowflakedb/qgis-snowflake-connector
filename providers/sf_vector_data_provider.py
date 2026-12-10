@@ -672,10 +672,11 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         column_name = self.fields().field(fieldIndex).name()
         results = set()
         quoted_col = quote_identifier(column_name)
-        query = (
-            f"SELECT DISTINCT {quoted_col} FROM {self._from_clause} "  # nosec B608 - identifier escaped via quote_identifier; from_clause is pre-quoted
-            f"ORDER BY {quoted_col}"
-        )
+        query = f"SELECT DISTINCT {quoted_col} FROM {self._from_clause}"  # nosec B608 - identifier escaped via quote_identifier; from_clause is pre-quoted
+        where_parts = self._aggregate_where_parts()
+        if where_parts:
+            query += " WHERE " + " AND ".join(f"({part})" for part in where_parts)  # nosec B608 - parts are compiler-validated / built from quoted identifiers
+        query += f" ORDER BY {quoted_col}"
         if limit >= 0:
             query += f" LIMIT {limit}"  # nosec B608 - limit is an int
 

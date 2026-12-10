@@ -31,9 +31,9 @@ Runs inside QGIS against a saved plugin connection. Tiers:
 | Class | Opt-in | What it covers |
 |-------|--------|----------------|
 | `TestPluginInstall` | no | plugin active and not the dependency stub; `snowflake-connector-python`/`cryptography`/`pyOpenSSL` import (GEN_EMAIL regression); data provider `snowflakedb`; 7 Processing algorithms; Browser + Data Source Manager providers; toolbar/menu actions (Cortex honours `show_cortex_tools`); invalid URI does not crash; dependency message shows a real command |
-| `TestLiveReadOnly` | no | connection + `SELECT`; session `QUERY_TAG` is JSON; schema/table iterators; GEOGRAPHY layer (CRS, fields, count, geometries, extent); filter-rect request; `extent_mode=1`; `setSubsetString`; selection; read-only without primary key; `load_all_rows=1`; attribute-only layer; `sql_query=` layer; GEOMETRY layer (skipped if no non-empty GEOMETRY table); Execute SQL (success and error reporting); Import with `LIMIT`/`WHERE`; Extract by location |
-| `TestLiveWrite` | `write=True` | scratch schema `QGIS_E2E_<ts>_<rand>`, dropped at the end: Export GEOGRAPHY; Export GEOMETRY/3857 + reload; special strings/NULL round trip (quotes, commas, newlines, `\N`, unicode, emoji); editable layer with primary key; add/change attribute/change geometry/delete + commit; same-table export blocked; Snowflake-layer to new table; Import `WHERE`; Extract by location (intersects / within / within-distance); Buffer; Spatial join; H3 index + H3 layer load + H3 smart export (index column preserved); `OVERWRITE=False` does not replace |
-| `TestLiveCortex` | `cortex=True` | Cortex model list, Ask-Snowflake prompt, `AI_COMPLETE`, `extract_sql`, `EXPLAIN` of the generated SQL (spends credits) |
+| `TestLiveReadOnly` | no | connection + `SELECT`; session `QUERY_TAG` is JSON; schema/table iterators; GEOGRAPHY layer (CRS, fields, count, geometries, extent); filter-rect request; `extent_mode=1`; `setSubsetString`; selection; read-only without primary key; `load_all_rows=1`; attribute-only layer; `sql_query=` layer; GEOMETRY layer (skipped if no non-empty GEOMETRY table); Execute SQL (success and error reporting); Import with `LIMIT`/`WHERE`; Extract by location; project save/re-read with `authcfg=` (no alias or password in the file); locator search; H3 expression functions; Data Source Manager catalog task; SQL dialog grid task; Browser add-layer task; reconnect; every dialog constructs; consent refused blocks Execute SQL |
+| `TestLiveWrite` | `write=True` | scratch schema `QGIS_E2E_<ts>_<rand>`, dropped at the end: Export GEOGRAPHY; Export GEOMETRY/3857 + reload; special strings/NULL round trip (quotes, commas, newlines, `\N`, unicode, emoji); editable layer with primary key; add/change attribute/change geometry/delete + commit; same-table export blocked; Snowflake-layer to new table; Import `WHERE`; Extract by location (intersects / within / within-distance); Buffer; Spatial join; H3 index + H3 layer load + H3 smart export (index column preserved); `OVERWRITE=False` does not replace; subset / filter-expression / fid requests; `uniqueValues`/min/max pushdown honour the subset; Extract contains + `SELECTED_ONLY` + `LIMIT=0`; `OUTPUT_TABLE` CTAS (Import, Extract); `OVERWRITE=True` (Buffer, H3, Spatial join); join within / within-distance; Buffer on GEOMETRY keeps SRID; export INSERT fallback when the stage PUT fails; export appends + VARIANT via `PARSE_JSON`; add/delete field; read-only for `sql_query`/`extent_mode`; Execute SQL DML row count; GEOMETRY edit keeps SRID; spatial-filter dialog SQL to layer; oversized filter via temp table; mixed geometry table (Import collection, one Browser layer per type); consent refused creates nothing; 120k-row export (multiple staged files) |
+| `TestLiveCortex` | `cortex=True` | Cortex model list, Ask-Snowflake prompt, `AI_COMPLETE`, `extract_sql`, `EXPLAIN` of the generated SQL; Ask task (fetches schema context); Map brief task (PNG to multimodal model, parsed into sections). Spends credits |
 
 ### Run it
 
@@ -57,6 +57,27 @@ m.cleanup()                                               # DROP the scratch sch
 ```
 
 If a session dies mid-way, drop leftovers with `SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE STARTSWITH(SCHEMA_NAME, 'QGIS_E2E_')` and `DROP SCHEMA ... CASCADE` (only `QGIS_E2E_*`).
+
+### Full run (all tiers, per-call limit of about 55 s)
+
+Load the module once (`write=True, cortex=True`), then one `m.run(only=[...], keep_scratch=True)` call per batch below, reusing the same `m`; finish with `m.cleanup()`. Each batch fits the limit; split further if a call hits `_CodeDeadline`.
+
+| # | Tier | `only=[...]` |
+|---|------|--------------|
+| 1 | install | `"TestPluginInstall"` (no `keep_scratch`) |
+| 2 | read-only | `test_connection_select`, `test_query_tag_is_json`, `test_schema_and_table_iterators`, `test_geography_layer_basic`, `test_filter_rect_request`, `test_extent_mode_layer`, `test_subset_string`, `test_selection`, `test_read_only_without_primary_key` |
+| 3 | read-only | `test_load_all_rows_flag`, `test_attribute_only_layer`, `test_sql_query_layer`, `test_geometry_srid_layer`, `test_execute_sql_select`, `test_execute_sql_error_is_reported`, `test_import_limit_and_where`, `test_extract_by_location_intersects` |
+| 4 | read-only | `test_project_uri_redacts_connection`, `test_locator_finds_table`, `test_expression_functions`, `test_connect_task_catalog`, `test_execute_sql_query_task` |
+| 5 | read-only | `test_column_to_layer_task`, `test_reconnect_keeps_layer_working`, `test_dialogs_construct`, `test_trusted_action_denied` |
+| 6 | write | `test_01_`, `test_02_`, `test_03_`, `test_04_`, `test_05_edit` |
+| 7 | write | `test_05b_`, `test_05c_`, `test_05d_`, `test_06_`, `test_07_`, `test_08_` |
+| 8 | write | `test_09_`, `test_10_`, `test_11_`, `test_12_`, `test_13_` (split in two if slow) |
+| 9 | write | `test_14_`, `test_15_`, `test_16_`; `test_17_`, `test_18_`; `test_19_`; `test_20_`, `test_21_` |
+| 10 | write | `test_22_`, `test_23_`; `test_24_`, `test_25_`, `test_26_`; `test_27_`, `test_28_`; `test_29_` |
+| 11 | write | `test_30_`, `test_31_`; `test_32_` |
+| 12 | cortex | `m.drop_scratch()`, then `"TestLiveCortex"` |
+
+After the run: `m.cleanup()`, then check no `QGIS_E2E_*` schema is left. If the module was ever re-exec'd mid-run, the consent patch from the old copy can survive; `importlib.reload` the plugin's `helpers.trust_policy` to restore it. Finally reload the plugin (`qgis.utils.reloadPlugin`) and re-run batch 1 plus a couple of read-only tests.
 
 Notes:
 

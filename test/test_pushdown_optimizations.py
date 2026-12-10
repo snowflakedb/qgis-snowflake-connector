@@ -672,6 +672,11 @@ class TestMinMaxPushdown(unittest.TestCase):
         self.assertEqual(self.provider.count("def _aggregate_where_parts(self)"), 3)
         self.assertIn("self._h3_where_clause()] + super()", self.provider)
 
+    def test_unique_values_honour_subset_and_type_filters(self):
+        start = self.provider.index("    def uniqueValues(self")
+        end = self.provider.index("\n    def ", start + 1)
+        self.assertIn("self._aggregate_where_parts()", self.provider[start:end])
+
 
 def _load_bulk_load():
     import importlib.util

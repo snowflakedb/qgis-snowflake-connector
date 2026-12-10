@@ -45,8 +45,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -56,17 +58,26 @@ try:
     from qgis.core import (
         Qgis,
         QgsApplication,
+        QgsCoordinateReferenceSystem,
+        QgsExpression,
         QgsFeature,
         QgsFeatureRequest,
+        QgsFeedback,
+        QgsField,
         QgsGeometry,
+        QgsLocatorContext,
+        QgsMapRendererParallelJob,
+        QgsMapSettings,
         QgsPointXY,
+        QgsProcessingException,
         QgsProject,
         QgsProviderRegistry,
         QgsRectangle,
         QgsVectorDataProvider,
         QgsVectorLayer,
+        QgsWkbTypes,
     )
-    from qgis.PyQt.QtCore import QDate
+    from qgis.PyQt.QtCore import QDate, QSize, QVariant
     import processing
 except ImportError as exc:  # not inside QGIS
     raise unittest.SkipTest(f"e2e_regression needs a running QGIS: {exc}")
@@ -189,6 +200,34 @@ def feats(layer, limit=None, rect=None):
     if rect is not None:
         req.setFilterRect(rect)
     return list(layer.getFeatures(req))
+
+
+def deny_consent():
+    """Play a user who answers No to the trusted-action prompt."""
+    return mock.patch.object(
+        pm("helpers.trust_policy"), "require_trusted_action_consent", return_value=False
+    )
+
+
+def run_layer_task(task):
+    """Drive a layer-producing QgsTask synchronously; return (ok, layers it added)."""
+    before = set(QgsProject.instance().mapLayers())
+    ok = task.run()
+    task.finished(ok)
+    added = [lyr for lid, lyr in QgsProject.instance().mapLayers().items() if lid not in before]
+    return ok, added
+
+
+def remove_layers(layers):
+    QgsProject.instance().removeMapLayers([lyr.id() for lyr in layers])
+
+
+def string_field(name):
+    try:
+        from qgis.PyQt.QtCore import QMetaType
+        return QgsField(name, QMetaType.Type.QString)
+    except (ImportError, AttributeError, TypeError):
+        return QgsField(name, QVariant.String)
 
 
 # --------------------------------------------------------------------------- module setup
@@ -532,6 +571,147 @@ class TestLiveReadOnly(unittest.TestCase):
         out = r["OUTPUT"]
         self.assertGreater(out.featureCount(), 0)
 
+    # -- project persistence, locator, expressions
+    def test_project_uri_redacts_connection(self):
+        g = _need_geo(self)
+        stored = _geo_layer(name="e2e_project").dataProvider().dataSourceUri()
+        self.assertNotIn("connection_name=", stored)
+        self.assertIn("authcfg=", stored)
+        # Layers are persisted with layer.source(); UI paths build it with the authcfg token.
+        uri = layer_uri(g["schema"], g["table"], g["col"], g["gtype"], "GEOGRAPHY", g["srid"])
+        uri = uri.replace(f"connection_name={conn()}", pm("helpers.utils").connection_uri_token(conn()))
+        self.assertTrue(uri.startswith("authcfg="), uri)
+        lyr = snowflake_layer(uri, "e2e_project")
+        self.assertTrue(lyr.isValid(), lyr.error().summary())
+        count = lyr.featureCount()
+        with tempfile.TemporaryDirectory(prefix="qgis_e2e_") as tmp:
+            path = os.path.join(tmp, "e2e.qgs")
+            p = QgsProject()
+            p.addMapLayer(lyr)
+            self.assertTrue(p.write(path))
+            text = open(path, encoding="utf-8").read()
+            password = pm("helpers.utils").get_auth_information(conn()).get("password") or ""
+            if password:
+                self.assertNotIn(password, text)
+            self.assertNotIn(f"connection_name={conn()}", text)
+            p2 = QgsProject()
+            self.assertTrue(p2.read(path))
+            loaded = list(p2.mapLayers().values())
+            self.assertEqual(len(loaded), 1)
+            self.assertTrue(loaded[0].isValid(), loaded[0].error().summary())
+            self.assertEqual(loaded[0].featureCount(), count)
+
+    def test_locator_finds_table(self):
+        g = _need_geo(self)
+        from qgis.utils import plugins
+
+        flt = plugins[PLUGIN].locator_filter.clone()
+        found = []
+        flt.resultFetched.connect(lambda r: found.append(r.userData))
+        # Only search this connection: others may need MFA.
+        with mock.patch.object(pm("helpers.utils"), "get_connection_child_groups",
+                               return_value=[conn()]):
+            flt.fetchResults(g["table"], QgsLocatorContext(), QgsFeedback())
+        self.assertIn(
+            {"connection": conn(), "schema": g["schema"], "table": g["table"]}, found)
+
+    def test_expression_functions(self):
+        def ev(text):
+            e = QgsExpression(text)
+            value = e.evaluate()
+            self.assertFalse(e.hasEvalError(), f"{text}: {e.evalErrorString()}")
+            return value
+
+        self.assertEqual(ev("sf_h3_resolution('89283082803ffff')"), 9)
+        self.assertTrue(ev("sf_h3_is_valid('89283082803ffff')"))
+        self.assertFalse(ev("sf_h3_is_valid('nope')"))
+        self.assertEqual(ev("sf_h3_to_string(617700169957507071)"), "89283082803ffff")
+
+    # -- tasks behind the Browser / Data Source Manager / SQL dialog
+    def test_connect_task_catalog(self):
+        g = _need_geo(self)
+        task = pm("tasks.sf_connect_task").SFConnectTask(conn())
+        self.assertTrue(task.run())
+        schemas = {item.text(): item for item in task.rows_items}
+        self.assertIn(g["schema"], schemas)
+        item = schemas[g["schema"]]
+        tables = {item.child(r, 1).text() for r in range(item.rowCount())}
+        self.assertIn(g["table"], tables)
+
+    def test_execute_sql_query_task(self):
+        g = _need_geo(self)
+        task = pm("tasks.sf_execute_sql_query_task").SFExecuteSQLQueryTask(
+            f'SELECT * FROM "{g["schema"]}"."{g["table"]}"', limit=3,
+            context_information={"connection_name": conn(), "schema_name": g["schema"]},
+        )
+        self.assertTrue(task.run())
+        desc, rows, _h3 = task._result
+        self.assertTrue(desc)
+        self.assertEqual(len(rows), min(3, g["rows"]))
+
+    def test_column_to_layer_task(self):
+        g = _need_geo(self)
+        ctx = {
+            "connection_name": conn(), "database_name": STATE["database"],
+            "schema_name": g["schema"], "table_name": g["table"],
+            "geo_column": g["col"], "primary_key": "",
+        }
+        task = pm("tasks.sf_convert_column_to_layer_task").SFConvertColumnToLayerTask(
+            ctx, path="e2e", zoom_on_success=False)
+        ok, added = run_layer_task(task)
+        try:
+            self.assertTrue(ok, task._error_message)
+            self.assertEqual(len(added), 1)
+            self.assertTrue(added[0].isValid())
+            self.assertGreater(added[0].featureCount(), 0)
+        finally:
+            remove_layers(added)
+
+    def test_reconnect_keeps_layer_working(self):
+        _need_geo(self)
+        mgr = pm("managers.sf_connection_manager").SFConnectionManager.get_instance()
+        mgr.reconnect(conn())
+        lyr = _geo_layer(name="e2e_reconnect")
+        self.assertTrue(lyr.isValid())
+        self.assertTrue(feats(lyr, limit=3))
+        self.assertEqual(sql_scalar("SELECT 1"), 1)
+
+    def test_dialogs_construct(self):
+        g = _need_geo(self)
+        from qgis.utils import iface
+
+        parent = iface.mainWindow()
+        ctx = {"connection_name": conn(), "schema_name": g["schema"]}
+        builders = {
+            "sql": lambda: pm("dialogs.sf_sql_query_dialog").SFSQLQueryDialog(ctx, parent),
+            "connection": lambda: pm("dialogs.sf_connection_string_dialog").SFConnectionStringDialog(
+                parent, connection_name=conn()),
+            "new_schema": lambda: pm("dialogs.sf_new_schema_dialog").SFNewSchemaDialog(conn(), parent),
+            "new_table": lambda: pm("dialogs.sf_new_table_dialog").SFNewTableDialog(
+                g["schema"], conn(), parent),
+            "spatial_filter": lambda: pm("dialogs.sf_spatial_filter_dialog").SFSpatialFilterDialog(
+                conn(), g["schema"], g["table"], g["col"], parent),
+            "ask": lambda: pm("dialogs.sf_ask_dialog").SFAskDialog(ctx, parent),
+            "map_brief": lambda: pm("dialogs.sf_map_brief_dialog").SFMapBriefDialog(
+                ctx, iface=iface, parent=parent),
+            "data_source_manager": lambda: pm("dialogs.sf_data_source_manager_widget")
+            .SFDataSourceManagerWidget(None),
+        }
+        errors = {}
+        for name, build in builders.items():
+            try:
+                widget = build()
+                widget.close()
+                widget.deleteLater()
+            except Exception as exc:
+                errors[name] = repr(exc)
+        self.assertEqual(errors, {})
+
+    def test_trusted_action_denied(self):
+        with deny_consent():
+            with self.assertRaises(QgsProcessingException):
+                processing_run("snowflake:executesql", {"CONNECTION": conn(), "SQL": "SELECT 1"})
+
 
 # --------------------------------------------------------------------------- tier 2
 
@@ -805,6 +985,327 @@ class TestLiveWrite(unittest.TestCase):
         after = sql_scalar(f'SELECT MAX(ST_AREA(GEOM)) FROM {self.fq("E2E_BUF")}')
         self.assertEqual(before, after, "OVERWRITE=False must not replace an existing table")
 
+    # -- provider pushdown (E2E_POINTS: ID 1..20, VAL = ID * 1.5, NAME = name_<ID-1>)
+    def test_14_subset_expression_pushdown(self):
+        lyr = snowflake_layer(self.points_layer_uri("E2E_POINTS", pk="ID"), "e2e_subset")
+        expr = '"ID" > 5 AND "NAME" LIKE \'name_1%\''
+        self.assertTrue(lyr.setSubsetString(expr))
+        expected = sql_scalar(
+            f"SELECT COUNT(*) FROM {self.fq('E2E_POINTS')} WHERE ID > 5 AND NAME LIKE 'name_1%'")
+        self.assertEqual(expected, 10)
+        self.assertEqual(lyr.featureCount(), expected)
+        self.assertEqual(len(feats(lyr)), expected)
+        self.assertEqual(lyr.subsetString(), expr)
+        self.assertIn("filter=", lyr.dataProvider().dataSourceUri())
+
+    def test_15_filter_expression_and_fids(self):
+        lyr = snowflake_layer(self.points_layer_uri("E2E_POINTS", pk="ID"), "e2e_req")
+        got = list(lyr.getFeatures(QgsFeatureRequest().setFilterExpression('"VAL" >= 15')))
+        self.assertEqual(sorted(f["ID"] for f in got), list(range(10, 21)))
+        scan = {f["ID"]: f.id() for f in lyr.getFeatures()}
+        want = {2, 9, 17}
+        by_fid = list(lyr.getFeatures(QgsFeatureRequest().setFilterFids([scan[i] for i in want])))
+        self.assertEqual({f["ID"] for f in by_fid}, want)
+        self.assertEqual(len(feats(lyr, limit=4)), 4)
+
+    def test_16_unique_min_max_pushdown(self):
+        lyr = snowflake_layer(self.points_layer_uri("E2E_POINTS", pk="ID"), "e2e_agg")
+        dp = lyr.dataProvider()
+        val, flag = lyr.fields().indexOf("VAL"), lyr.fields().indexOf("FLAG")
+        self.assertEqual(dp.uniqueValues(flag), {True, False})
+        self.assertAlmostEqual(float(dp.minimumValue(val)), 1.5)
+        self.assertAlmostEqual(float(dp.maximumValue(val)), 30.0)
+        self.assertTrue(lyr.setSubsetString('"ID" <= 4'))
+        self.assertAlmostEqual(float(lyr.dataProvider().maximumValue(val)), 6.0)
+        self.assertEqual(len(lyr.uniqueValues(lyr.fields().indexOf("ID"))), 4)
+
+    # -- Processing parameter paths not covered above
+    def _extract(self, table, flt, predicate, **kw):
+        params = {
+            "CONNECTION": conn(), "SCHEMA": self.schema, "TABLE": table,
+            "GEO_COLUMN": "GEOM", "FILTER_LAYER": flt, "SELECTED_ONLY": False,
+            "PREDICATE": predicate, "DISTANCE": None, "WHERE_CLAUSE": "", "LIMIT": 100,
+            "OUTPUT_TABLE": "", "OUTPUT": "memory:e2e_extract",
+        }
+        params.update(kw)
+        return processing_run("snowflake:extractbylocation", params)
+
+    def test_17_extract_contains_selected_only(self):
+        # E2E_AREAS (test_11) is one box (-0.01, 0.4, 0.095, 0.6)
+        pts = QgsVectorLayer("Point?crs=epsg:4326&field=ID:integer", "e2e_flt_pts", "memory")
+        inside, outside = QgsFeature(pts.fields()), QgsFeature(pts.fields())
+        inside.setAttributes([1])
+        inside.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.05, 0.5)))
+        outside.setAttributes([2])
+        outside.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 0.5)))
+        pts.dataProvider().addFeatures([inside, outside])
+        fids = {f["ID"]: f.id() for f in pts.getFeatures()}
+        pts.selectByIds([fids[1]])
+        r = self._extract("E2E_AREAS", pts, 1, SELECTED_ONLY=True)
+        self.assertEqual(r["OUTPUT"].featureCount(), 1)
+        pts.selectByIds([fids[2]])
+        r = self._extract("E2E_AREAS", pts, 1, SELECTED_ONLY=True)
+        self.assertEqual(r["OUTPUT"].featureCount(), 0)
+        big = make_polygons([(-1, -1, 1, 1)], name="e2e_flt_big")
+        r = self._extract("E2E_POINTS", big, 0, LIMIT=0)
+        self.assertEqual(r["OUTPUT"].featureCount(), 20)
+
+    def test_18_import_and_extract_output_table(self):
+        processing_run(
+            "snowflake:importfromsnowflake",
+            {"CONNECTION": conn(), "SCHEMA": self.schema, "TABLE": "E2E_POINTS",
+             "GEO_COLUMN": "GEOM", "WHERE_CLAUSE": "ID <= 5", "LIMIT": 0,
+             "OUTPUT_TABLE": "E2E_IMPORT_CTAS", "OUTPUT": "memory:e2e_unused"},
+        )
+        self.assertEqual(self.count("E2E_IMPORT_CTAS"), 5)
+        self.assertEqual(column_type(self.schema, "E2E_IMPORT_CTAS", "GEOM"), "GEOGRAPHY")
+        flt = make_polygons([(-0.01, 0.4, 0.095, 0.6)], name="e2e_flt")
+        self._extract("E2E_POINTS", flt, 0, OUTPUT_TABLE="E2E_EXTRACT_CTAS")
+        self.assertEqual(self.count("E2E_EXTRACT_CTAS"), 10)
+        self.assertEqual(column_type(self.schema, "E2E_EXTRACT_CTAS", "GEOM"), "GEOGRAPHY")
+
+    def test_19_overwrite_true_replaces(self):
+        base = {"CONNECTION": conn(), "SCHEMA": self.schema, "TABLE": "E2E_POINTS", "GEO_COLUMN": "GEOM"}
+        before = sql_scalar(f'SELECT MAX(ST_AREA(GEOM)) FROM {self.fq("E2E_BUF")}')
+        processing_run("snowflake:buffertable",
+                       {**base, "DISTANCE": 1, "OUTPUT_TABLE": "E2E_BUF", "OVERWRITE": True})
+        after = sql_scalar(f'SELECT MAX(ST_AREA(GEOM)) FROM {self.fq("E2E_BUF")}')
+        self.assertLess(after, before)
+        processing_run("snowflake:h3index",
+                       {**base, "RESOLUTION": 9, "OUTPUT_TABLE": "E2E_H3", "OVERWRITE": True})
+        self.assertEqual(
+            sql_scalar(f'SELECT MIN(H3_GET_RESOLUTION(H3_INDEX)) FROM {self.fq("E2E_H3")}'), 9)
+        processing_run(
+            "snowflake:spatialjoin",
+            {"CONNECTION": conn(), "SCHEMA": self.schema, "LEFT_TABLE": "E2E_POINTS",
+             "LEFT_GEO": "GEOM", "RIGHT_TABLE": "E2E_AREAS", "RIGHT_GEO": "GEOM",
+             "PREDICATE": 3, "DISTANCE": 100000, "OUTPUT_TABLE": "E2E_JOIN", "OVERWRITE": True},
+        )
+        self.assertEqual(self.count("E2E_JOIN"), 20)
+
+    def test_20_spatial_join_within_and_dwithin(self):
+        def join(predicate, distance, out):
+            processing_run(
+                "snowflake:spatialjoin",
+                {"CONNECTION": conn(), "SCHEMA": self.schema, "LEFT_TABLE": "E2E_POINTS",
+                 "LEFT_GEO": "GEOM", "RIGHT_TABLE": "E2E_AREAS", "RIGHT_GEO": "GEOM",
+                 "PREDICATE": predicate, "DISTANCE": distance, "OUTPUT_TABLE": out,
+                 "OVERWRITE": False},
+            )
+            return self.count(out)
+
+        self.assertEqual(join(2, None, "E2E_JOIN_WITHIN"), 10)
+        n = join(3, 2000, "E2E_JOIN_DWITHIN")  # 0.01 deg ~ 1.1 km: adds a few points
+        self.assertGreater(n, 10)
+        self.assertLess(n, 20)
+
+    def test_21_buffer_geometry_table(self):
+        processing_run(
+            "snowflake:buffertable",
+            {"CONNECTION": conn(), "SCHEMA": self.schema, "TABLE": "E2E_POLYS_3857",
+             "GEO_COLUMN": "GEOM", "DISTANCE": 10, "OUTPUT_TABLE": "E2E_BUF_3857", "OVERWRITE": False},
+        )
+        self.assertEqual(self.count("E2E_BUF_3857"), 2)
+        self.assertEqual(column_type(self.schema, "E2E_BUF_3857", "GEOM"), "GEOMETRY")
+        self.assertEqual(sql_scalar(f'SELECT ST_SRID(GEOM) FROM {self.fq("E2E_BUF_3857")} LIMIT 1'), 3857)
+        grew = sql_scalar(
+            f'SELECT MIN(ST_AREA(b.GEOM) - ST_AREA(p.GEOM)) FROM {self.fq("E2E_BUF_3857")} b '
+            f'JOIN {self.fq("E2E_POLYS_3857")} p ON b.ID = p.ID')
+        self.assertGreater(float(grew), 0)
+
+    # -- export paths
+    def test_22_export_values_fallback(self):
+        alg = pm("qgis_snowflake_connector_algorithm")
+        err = pm("helpers.bulk_load").StageUploadError("forced by e2e")
+        names = ["plain", "O'Brien", 'say "hi"', "comma,sep", "line\nbreak", "\\N",
+                 "ü 漢字 😀", None, "tab\tsep", "semi;colon"]
+        with mock.patch.object(alg, "stage_and_copy", side_effect=err) as staged, \
+                mock.patch.object(alg.QGISSnowflakeConnectorAlgorithm, "_insert_via_values",
+                                  autospec=True,
+                                  side_effect=alg.QGISSnowflakeConnectorAlgorithm._insert_via_values) as values:
+            export_layer(make_points(len(names), "e2e_values", names=names), self.schema, "E2E_VALUES")
+        self.assertTrue(staged.called)
+        self.assertTrue(values.called)
+        got = [r[0] for r in sql(f'SELECT NAME FROM {self.fq("E2E_VALUES")} ORDER BY ID')]
+        self.assertEqual(got, names)
+        self.assertEqual(column_type(self.schema, "E2E_VALUES", "D"), "DATE")
+
+    def test_23_export_append_variant(self):
+        sql(f'CREATE TABLE {self.fq("E2E_VARIANT")} (ID NUMBER, PROPS VARIANT, GEOM GEOGRAPHY)')
+        lyr = QgsVectorLayer("Point?crs=epsg:4326&field=ID:integer&field=PROPS:string",
+                             "e2e_variant", "memory")
+        rows = []
+        for i, props in enumerate(['{"a": 1, "tags": ["x"]}', '{"a": 2}']):
+            f = QgsFeature(lyr.fields())
+            f.setAttributes([i + 1, props])
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(i, i)))
+            rows.append(f)
+        lyr.dataProvider().addFeatures(rows)
+        export_layer(lyr, self.schema, "E2E_VARIANT")
+        export_layer(lyr, self.schema, "E2E_VARIANT")  # second run appends
+        self.assertEqual(self.count("E2E_VARIANT"), 4)
+        self.assertEqual(
+            sql(f'SELECT DISTINCT TYPEOF(PROPS) FROM {self.fq("E2E_VARIANT")}'), [("OBJECT",)])
+        self.assertEqual(sql_scalar(
+            f'SELECT SUM(PROPS:a::INT) FROM {self.fq("E2E_VARIANT")}'), 6)
+        self.assertEqual(sql_scalar(
+            f'SELECT PROPS:tags[0]::STRING FROM {self.fq("E2E_VARIANT")} WHERE ID = 1 LIMIT 1'), "x")
+
+    # -- edit paths
+    def test_24_add_delete_field(self):
+        lyr = snowflake_layer(self.points_layer_uri("E2E_POINTS", pk="ID"), "e2e_fields")
+        self.assertTrue(lyr.isValid())
+        try:
+            self.assertTrue(lyr.startEditing())
+            self.assertTrue(lyr.addAttribute(string_field("EXTRA")))
+            self.assertTrue(lyr.commitChanges(), lyr.commitErrors())
+            self.assertEqual(column_type(self.schema, "E2E_POINTS", "EXTRA"), "TEXT")
+            self.assertTrue(lyr.startEditing())
+            self.assertTrue(lyr.deleteAttribute(lyr.fields().indexOf("EXTRA")))
+            self.assertTrue(lyr.commitChanges(), lyr.commitErrors())
+            self.assertIsNone(column_type(self.schema, "E2E_POINTS", "EXTRA"))
+        finally:
+            if lyr.isEditable():
+                lyr.rollBack()
+            sql(f'ALTER TABLE {self.fq("E2E_POINTS")} DROP COLUMN IF EXISTS EXTRA')
+
+    def test_25_read_only_reasons(self):
+        q = f'SELECT * FROM {self.fq("E2E_POINTS")}'
+        sql_layer = snowflake_layer(
+            f"connection_name={conn()} sql_query={q} schema_name={self.schema} srid=4326 "
+            "geom_column=GEOM geometry_type=Point geo_column_type=GEOGRAPHY primary_key=ID "
+            "single_geom_layer=1",
+            "e2e_ro_sql",
+        )
+        extent = snowflake_layer(self.points_layer_uri("E2E_POINTS", pk="ID", extra="extent_mode=1"),
+                                 "e2e_ro_extent")
+        for lyr in (sql_layer, extent):
+            self.assertTrue(lyr.isValid(), lyr.error().summary())
+            caps = lyr.dataProvider().capabilities()
+            self.assertFalse(caps & QgsVectorDataProvider.Capability.AddFeatures, lyr.name())
+            self.assertFalse(caps & QgsVectorDataProvider.Capability.ChangeAttributeValues, lyr.name())
+
+    def test_26_execute_sql_dml_rowcount(self):
+        r = processing_run(
+            "snowflake:executesql",
+            {"CONNECTION": conn(), "SQL": f'UPDATE {self.fq("E2E_POINTS")} SET VAL = VAL WHERE ID <= 3'},
+        )
+        self.assertIn("Rows affected: 3", r["OUTPUT"])
+
+    def test_27_geometry_edit_keeps_srid(self):
+        lyr = snowflake_layer(
+            layer_uri(self.schema, "E2E_POLYS_3857", "GEOM", "Polygon", "GEOMETRY", 3857, pk="ID"),
+            "e2e_edit_3857",
+        )
+        self.assertTrue(lyr.isValid(), lyr.error().summary())
+        fid = next(f.id() for f in lyr.getFeatures() if f["ID"] == 1)
+        self.assertTrue(lyr.startEditing())
+        self.assertTrue(lyr.changeGeometry(fid, QgsGeometry.fromRect(QgsRectangle(0, 0, 1000, 1000))))
+        ok = lyr.commitChanges()
+        errors = lyr.commitErrors()
+        if not ok:
+            lyr.rollBack()
+        self.assertTrue(ok, errors)
+        row = sql(f'SELECT ST_SRID(GEOM), ST_XMAX(GEOM) FROM {self.fq("E2E_POLYS_3857")} WHERE ID = 1')[0]
+        self.assertEqual(row[0], 3857)
+        self.assertAlmostEqual(float(row[1]), 1000.0, places=3)
+
+    # -- Browser "Download with spatial filter" and oversized filters
+    def test_28_spatial_filter_dialog_to_layer(self):
+        dlg = pm("dialogs.sf_spatial_filter_dialog").SFSpatialFilterDialog(
+            conn(), self.schema, "E2E_POINTS", "GEOM")
+        try:
+            dlg.radio_extent.setChecked(True)
+            for edit, v in zip((dlg.xmin_edit, dlg.ymin_edit, dlg.xmax_edit, dlg.ymax_edit),
+                               ("-0.01", "0.4", "0.095", "0.6")):
+                edit.setText(v)
+            dlg.where_edit.setPlainText("ID > 2")
+            dlg.limit_spin.setValue(0)
+            query = dlg.build_sql()
+        finally:
+            dlg.deleteLater()
+        self.assertIn("ST_INTERSECTS", query.upper())
+        ctx = {"connection_name": conn(), "schema_name": self.schema, "geo_column_name": "GEOM",
+               "geo_column_type_is_h3": False, "primary_key": ""}
+        task = pm("tasks.sf_convert_sql_query_to_layer_task").SFConvertSQLQueryToLayerTask(
+            query, "e2e_spatial_filter", ctx, zoom_on_success=False)
+        ok, added = run_layer_task(task)
+        try:
+            self.assertTrue(ok, task._error_message)
+            self.assertEqual(len(added), 1)
+            self.assertEqual(added[0].featureCount(), 8)  # IDs 3..10
+        finally:
+            remove_layers(added)
+
+    def test_29_oversized_filter_uses_temp_table(self):
+        # 60k-vertex circle, WKT > 800k chars (the inline limit). Radius 0.0455 around
+        # (0.05, 0.5) contains points x = 0.01..0.09 -> 9 points.
+        n = 60000
+        ring = [QgsPointXY(0.05 + 0.0455 * math.cos(2 * math.pi * k / n),
+                           0.5 + 0.0455 * math.sin(2 * math.pi * k / n)) for k in range(n)]
+        lyr = QgsVectorLayer("Polygon?crs=epsg:4326", "e2e_big_filter", "memory")
+        f = QgsFeature()
+        f.setGeometry(QgsGeometry.fromPolygonXY([ring + [ring[0]]]))
+        lyr.dataProvider().addFeatures([f])
+        temp = pm("helpers.filter_temp_table")
+        with mock.patch.object(temp, "create_filter_temp_table",
+                               wraps=temp.create_filter_temp_table) as create:
+            r = self._extract("E2E_POINTS", lyr, 0)
+        self.assertTrue(create.called, "filter was sent inline, not via a temp table")
+        self.assertEqual(r["OUTPUT"].featureCount(), 9)
+
+    def test_30_mixed_geometry_table(self):
+        sql(f"CREATE TABLE {self.fq('E2E_MIXED')} (ID NUMBER, GEOM GEOGRAPHY) AS "
+            "SELECT COLUMN1, TO_GEOGRAPHY(COLUMN2) FROM VALUES (1, 'POINT(1 1)'), (2, 'POINT(2 2)'), "
+            "(3, 'POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))')")
+        r = processing_run(
+            "snowflake:importfromsnowflake",
+            {"CONNECTION": conn(), "SCHEMA": self.schema, "TABLE": "E2E_MIXED",
+             "GEO_COLUMN": "GEOM", "WHERE_CLAUSE": "", "LIMIT": 0,
+             "OUTPUT_TABLE": "", "OUTPUT": "memory:e2e_mixed"},
+        )
+        out = r["OUTPUT"]
+        self.assertEqual(out.featureCount(), 3)
+        self.assertEqual(QgsWkbTypes.flatType(out.wkbType()), QgsWkbTypes.Type.GeometryCollection)
+        self.assertEqual(out.crs().postgisSrid(), 4326)
+        ctx = {"connection_name": conn(), "database_name": STATE["database"],
+               "schema_name": self.schema, "table_name": "E2E_MIXED",
+               "geo_column": "GEOM", "primary_key": ""}
+        task = pm("tasks.sf_convert_column_to_layer_task").SFConvertColumnToLayerTask(
+            ctx, path="e2e_mixed", zoom_on_success=False)
+        ok, added = run_layer_task(task)
+        try:
+            self.assertTrue(ok, task._error_message)
+            counts = {QgsWkbTypes.geometryDisplayString(lyr.geometryType()): lyr.featureCount()
+                      for lyr in added}
+            self.assertEqual(counts, {"Point": 2, "Polygon": 1})
+        finally:
+            remove_layers(added)
+
+    def test_31_export_denied_creates_nothing(self):
+        with deny_consent():
+            with self.assertRaises(QgsProcessingException):
+                export_layer(make_points(3, "e2e_denied"), self.schema, "E2E_DENIED")
+        self.assertEqual(sql_scalar(
+            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE "
+            f"TABLE_SCHEMA = '{self.schema}' AND TABLE_NAME = 'E2E_DENIED'"), 0)
+
+    def test_32_large_export_multi_file(self):
+        n = 120_000  # > ROWS_PER_FILE (100k): two staged files
+        self.assertGreater(n, pm("helpers.bulk_load").ROWS_PER_FILE)
+        lyr = QgsVectorLayer("Point?crs=epsg:4326&field=ID:integer", "e2e_large", "memory")
+        fields = lyr.fields()
+        batch = []
+        for i in range(n):
+            f = QgsFeature(fields)
+            f.setAttributes([i])
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY((i % 1000) * 0.001, (i // 1000) * 0.001)))
+            batch.append(f)
+        lyr.dataProvider().addFeatures(batch)
+        export_layer(lyr, self.schema, "E2E_LARGE")
+        self.assertEqual(self.count("E2E_LARGE"), n)
+        self.assertEqual(sql_scalar(f'SELECT COUNT(DISTINCT ID) FROM {self.fq("E2E_LARGE")}'), n)
+
 
 def drop_scratch():
     """Drop the write tier's scratch schema (only ever a ``QGIS_E2E_*`` schema)."""
@@ -857,6 +1358,69 @@ class TestLiveCortex(unittest.TestCase):
             sql("EXPLAIN " + extracted, g["schema"])  # valid, read-only SQL
         except Exception as exc:
             self.fail(f"generated SQL is not valid: {exc}\nmodel answer: {answer!r}\nextracted: {extracted!r}")
+
+    def test_ask_task(self):
+        """Ask Snowflake dialog path: the task fetches schema context itself."""
+        g = STATE.get("GEOGRAPHY")
+        if not g:
+            self.skipTest("no GEOGRAPHY table to ask about")
+        cx = pm("helpers.cortex")
+        model = cx.choose_model(
+            cx.models_for_ask_snowflake(cx.fetch_cortex_base_models(conn())), None, cx.DEFAULT_SQL_MODEL)
+        task = pm("tasks.sf_cortex_complete_task").SFCortexCompleteTask(
+            conn(), model, question=f"How many rows are in {g['table']}?",
+            database=STATE["database"], schema=g["schema"],
+            context_information={"connection_name": conn(), "schema_name": g["schema"]},
+        )
+        errors = []
+        task.on_handle_error.connect(lambda title, msg: errors.append(f"{title}: {msg}"))
+        self.assertTrue(task.run(), errors)
+        extracted = cx.extract_sql(task._response)
+        self.assertTrue(extracted.upper().lstrip("( ").startswith(("SELECT", "WITH")), task._response)
+        sql("EXPLAIN " + extracted, g["schema"])
+
+    def test_map_brief_task(self):
+        """Map brief path: render a PNG, send it to a multimodal model, parse sections."""
+        cx = pm("helpers.cortex")
+        capture = pm("helpers.map_capture")
+        models = cx.models_for_map_brief(cx.fetch_cortex_base_models(conn()))
+        if not models:
+            self.skipTest("no multimodal Cortex model available")
+        model = cx.choose_model(models, None, cx.DEFAULT_MULTIMODAL_MODEL)
+        from qgis.utils import iface
+
+        canvas_png, _ = capture.render_canvas_png(iface.mapCanvas())
+        os.remove(canvas_png)
+        lyr = make_polygons([(0, 0, 1, 1), (2, 0, 3, 1), (0, 2, 1, 3)], name="e2e_brief")
+        settings = QgsMapSettings()
+        settings.setLayers([lyr])
+        settings.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+        settings.setExtent(QgsRectangle(-0.5, -0.5, 3.5, 3.5))
+        settings.setOutputSize(QSize(400, 400))
+        job = QgsMapRendererParallelJob(settings)
+        job.start()
+        job.waitForFinished()
+        fd, png = tempfile.mkstemp(prefix="qgis_e2e_", suffix=".png")
+        os.close(fd)
+        self.assertTrue(job.renderedImage().save(png, "PNG"))
+        session = pm("helpers.map_stage").MapImageSession(conn(), STATE["database"], "PUBLIC")
+        session.set_local_png(png)
+        try:
+            context = cx.build_map_context(
+                extent_wkt="POLYGON((-0.5 -0.5, 3.5 -0.5, 3.5 3.5, -0.5 3.5, -0.5 -0.5))",
+                scale=0.0, crs_authid="EPSG:4326",
+                layer_blocks=[cx.format_layer_block(capture.collect_layer_record(lyr, 0))],
+            )
+            task = pm("tasks.sf_map_brief_task").SFMapBriefTask(
+                session, model, cx.build_brief_prompt("", context))
+            ok = task.run()
+            self.assertTrue(ok, f"{task._error_title}: {task._error_message}")
+            sections = cx.split_brief_sections(task._response)
+            filled = [s for s in cx.BRIEF_SECTIONS if sections.get(s, "").strip()]
+            self.assertGreaterEqual(len(filled), 2, task._response)
+        finally:
+            session.release()
+            session.cleanup_local_png()
 
 
 def _lit(text: str) -> str:
