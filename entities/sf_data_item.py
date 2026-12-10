@@ -12,7 +12,9 @@ from ..helpers.limits import H3_COLUMN_TYPES
 from ..helpers.map_zoom import zoom_canvas_to_layer
 from ..helpers.messages import (
     LargeDatasetChoice,
+    canvas_extent_available,
     get_large_dataset_choice,
+    large_spatial_dataset_dialog_text,
 )
 from ..helpers.utils import (
     connection_uri_token,
@@ -28,7 +30,11 @@ from ..helpers.utils import (
     on_handle_warning,
     remove_connection,
 )
-from ..helpers.sql import quote_literal
+from ..helpers.sql import qualified_table_name, quote_literal
+from ..local_grid.large_data.discovery import list_table_columns
+from ..local_grid.large_data.window import build_binning_sql, classify_columns
+from ..local_grid import crs_resolver as local_grid_crs
+from ..tasks.sf_window_cache_task import SFWindowCacheTask
 from ..tasks.sf_convert_column_to_layer_task import SFConvertColumnToLayerTask
 from ..tasks.sf_convert_sql_query_to_layer_task import SFConvertSQLQueryToLayerTask
 from ..dialogs.sf_connection_string_dialog import SFConnectionStringDialog
@@ -119,8 +125,14 @@ class SFDataItem(QgsDataItem):
 
             elif self.item_type == "fields":
                 self.create_fields_item(children)
+            elif self.item_type == "imagery":
+                self.create_imagery_item(children)
+            elif self.item_type == "imagery_entry":
+                pass
             else:
                 self.create_default_item(children)
+                if self.item_type == "connection" and local_grid_crs.is_enabled():
+                    self._append_imagery_folder(children)
 
             return children
 
@@ -549,6 +561,7 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                     '"Load all rows" will load the full dataset '
                     "(this may be slow and memory-intensive)."
                 ),
+                spatial=False,
             )
             if choice == LargeDatasetChoice.CANCEL:
                 return False
@@ -584,12 +597,20 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
         zoom_canvas_to_layer(layer)
         return True
 
-    def _start_add_table_layer(self, extent_mode: bool = False) -> bool:
+    def _start_add_table_layer(
+        self,
+        extent_mode: bool = False,
+        window: typing.Optional[dict] = None,
+        topo_settings: typing.Optional[dict] = None,
+    ) -> bool:
         """Queue SFConvertColumnToLayerTask for this table item.
 
         Args:
             extent_mode: When True, the layer URI includes extent_mode=1 so
                 each render fetches only features inside the map extent (#106).
+            window: Optional time-window / equipment / survey-date filter
+                stored in the layer URI (mine maps).
+            topo_settings: Optional topo-line layer settings.
         """
         schema_data_item = self.parent()
         if self.path() in schema_data_item._running_tasks:
@@ -631,20 +652,24 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                 else:
                     choice = get_large_dataset_choice(
                         "SFConvertColumnToLayerTask Dataset is too large",
-                        (
-                            "The dataset is too large. Please consider using "
-                            '"Execute SQL" to limit the result set.\n\n'
-                            f'"Load sample" will load a random sample of {limit_size // 1000} '
-                            "thousand rows.\n"
-                            '"Load all rows" will load the full dataset '
-                            "(this may be slow and memory-intensive).\n"
-                            'Or right-click the table and choose '
-                            '"Add with map-extent loading".'
+                        large_spatial_dataset_dialog_text(
+                            limit_size // 1000,
+                            canvas_extent_available(),
                         ),
                     )
                     if choice == LargeDatasetChoice.CANCEL:
                         return False
-                    load_all_rows = choice == LargeDatasetChoice.LOAD_ALL
+                    if choice == LargeDatasetChoice.EXTENT_MODE:
+                        effective_extent_mode = True
+                    elif choice == LargeDatasetChoice.LOAD_ALL:
+                        load_all_rows = True
+                    elif choice in (
+                        LargeDatasetChoice.SAMPLE_EXTENT,
+                        LargeDatasetChoice.SAMPLE,
+                    ):
+                        # Limited layer; iterator samples inside the canvas
+                        # extent via ST_INTERSECTS + SAMPLE (#135).
+                        load_all_rows = False
 
         context_information["primary_key"] = prompt_and_get_primary_key(
             context_information=context_information, data_type=self.geom_type
@@ -656,6 +681,8 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
             path=self.path(),
             load_all_rows=load_all_rows,
             extent_mode=effective_extent_mode,
+            window=window,
+            topo_settings=topo_settings,
         )
         snowflake_covert_column_to_layer_task.on_handle_error.connect(
             slot=on_handle_error
@@ -757,6 +784,25 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                 )
                 action_list.append(self.spatial_filter_action)
 
+            if self.item_type == "imagery":
+                add_action = QAction("Add imagery…", None)
+                add_action.triggered.connect(self.on_add_imagery_triggered)
+                action_list.append(add_action)
+                add_all = QAction("Add all dates to map", None)
+                add_all.triggered.connect(self.on_add_all_imagery_triggered)
+                action_list.append(add_all)
+                refresh = QAction("Refresh", None)
+                refresh.triggered.connect(self.on_refresh_action_triggered)
+                action_list.append(refresh)
+
+            if self.item_type == "imagery_entry":
+                add_one = QAction("Add to map", None)
+                add_one.triggered.connect(self.on_add_imagery_entry_triggered)
+                action_list.append(add_one)
+                remove = QAction("Remove from catalog", None)
+                remove.triggered.connect(self.on_remove_imagery_entry_triggered)
+                action_list.append(remove)
+
             if self.item_type == "root":
                 self.new_connection_action = QAction("New Connection", None)
                 self.new_connection_action.triggered.connect(
@@ -772,10 +818,201 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                 f"SFDataItem - Data item actions creation failed.\n\nExtended error information:\n{str(e)}",
             )
 
+    def _window_context(self) -> dict:
+        schema_data_item = self.parent()
+        auth_information = get_auth_information(self.connection_name)
+        return {
+            "connection_name": self.connection_name,
+            "database_name": auth_information["database"],
+            "schema_name": schema_data_item.clean_name,
+            "table_name": self.clean_name,
+            "geo_column": self.geom_column,
+            "geom_type": self.geom_type,
+        }
+
+
+    def _append_imagery_folder(self, children: typing.List["SFDataItem"]) -> None:
+        """Insert a Browser "Imagery" node under a connection (mine grids on)."""
+        item = self._create_data_item(
+            name="Imagery",
+            type="imagery",
+            connection_name=self.connection_name,
+            clean_name="Imagery",
+            path=f"{self.path()}/Imagery",
+            icon_path=os.path.join(_IMAGES_DIR, "schema.svg"),
+        )
+        children.insert(0, item)
+
+    def create_imagery_item(self, children: typing.List["SFDataItem"]) -> None:
+        from ..local_grid.imagery.settings import get_catalog
+
+        for entry in get_catalog(self.connection_name):
+            children.append(
+                self._create_data_item(
+                    name=entry.label(),
+                    type="imagery_entry",
+                    connection_name=self.connection_name,
+                    clean_name=entry.id,
+                    path=f"{self.path()}/{entry.id}",
+                    icon_path=os.path.join(_IMAGES_DIR, "table.svg"),
+                )
+            )
+
+    def _ask_window_options(self) -> typing.Optional[dict]:
+        """Show the window dialog for tables with a timestamp/date column.
+
+        Returns the chosen options, ``{"mode": "plain"}`` when no dialog is
+        needed, or ``None`` when the user cancels.
+        """
+        from ..dialogs.sf_window_dialog import MODE_PLAIN, SFWindowDialog
+
+        try:
+            columns = list_table_columns(self._window_context())
+        except Exception as e:
+            QgsMessageLog.logMessage(
+                f"Could not list columns for window options: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+            return {"mode": MODE_PLAIN}
+        groups = classify_columns(columns)
+        if not (groups["time"] or groups["date"]):
+            return {"mode": MODE_PLAIN}
+        dialog = SFWindowDialog(columns, self.geom_type, None)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.options()
+
+    def _start_window_cache(self, options: dict) -> None:
+        task = SFWindowCacheTask(
+            self._window_context(),
+            options["window"],
+            refresh=bool(options.get("refresh")),
+        )
+        task.on_handle_error.connect(on_handle_error)
+        QgsApplication.taskManager().addTask(task)
+
+    def _start_binned_layer(self, options: dict) -> None:
+        from ..local_grid.agent.style_apply import apply_style_spec
+
+        context = self._window_context()
+        srid = get_srid_from_table_geo_column(
+            geo_column_name=self.geom_column,
+            table_name=self.clean_name,
+            context_information=context,
+        )
+        bin_size = options["bin_size"]
+        query = build_binning_sql(
+            qualified_table_name(
+                context["database_name"], context["schema_name"], self.clean_name
+            ),
+            self.geom_column,
+            bin_size,
+            int(srid or 0),
+            options["window"],
+        )
+        task = SFConvertSQLQueryToLayerTask(
+            query=query,
+            layer_name=f"{self.clean_name} bins {bin_size:g}",
+            context_information={
+                "connection_name": self.connection_name,
+                "schema_name": context["schema_name"],
+                "geo_column_name": "CELL",
+                "geo_column_type_is_h3": False,
+                "h3_sf_col_type": None,
+            },
+        )
+        task.on_layers_added.connect(
+            lambda layers: [
+                apply_style_spec(
+                    layer,
+                    {
+                        "mode": "graduated",
+                        "field": "PING_COUNT",
+                        "classes": 5,
+                        "ramp": "viridis",
+                    },
+                )
+                for layer in layers
+            ]
+        )
+        QgsApplication.taskManager().addTask(task)
+
+
+    def on_add_imagery_triggered(self) -> None:
+        from ..dialogs.sf_imagery_dialog import SFImageryDialog
+        from ..local_grid.imagery.add_layer import add_imagery_item
+        from ..local_grid.imagery.settings import upsert_item
+
+        dialog = SFImageryDialog(self.connection_name, None)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        item = dialog.item()
+        if item is None:
+            return
+        upsert_item(self.connection_name, item)
+        try:
+            add_imagery_item(item, message_bar=None)
+        except Exception as e:
+            QMessageBox.warning(
+                None, "Add imagery", f"Catalog entry saved, but the layer failed:\n{e}"
+            )
+        self.refresh()
+
+    def on_add_all_imagery_triggered(self) -> None:
+        from ..local_grid.imagery.add_layer import add_imagery_item
+        from ..local_grid.imagery.settings import get_catalog
+
+        errors = []
+        for entry in get_catalog(self.connection_name):
+            try:
+                add_imagery_item(entry, message_bar=None)
+            except Exception as e:
+                errors.append(f"{entry.label()}: {e}")
+        if errors:
+            QMessageBox.warning(
+                None, "Add imagery", "Some layers failed:\n" + "\n".join(errors)
+            )
+
+    def on_add_imagery_entry_triggered(self) -> None:
+        from ..local_grid.imagery.add_layer import add_imagery_item
+        from ..local_grid.imagery.settings import find_item
+
+        entry = find_item(self.connection_name, self.clean_name)
+        if entry is None:
+            QMessageBox.warning(None, "Add imagery", "Catalog entry not found.")
+            return
+        try:
+            add_imagery_item(entry, message_bar=None)
+        except Exception as e:
+            QMessageBox.warning(None, "Add imagery", str(e))
+
+    def on_remove_imagery_entry_triggered(self) -> None:
+        from ..local_grid.imagery.settings import remove_item
+
+        remove_item(self.connection_name, self.clean_name)
+        parent = self.parent()
+        if parent is not None:
+            parent.refresh()
+
     def on_add_with_extent_mode_triggered(self) -> None:
         """Add this table as a layer that loads features by map extent (#106)."""
+        from ..dialogs.sf_window_dialog import MODE_BINS, MODE_CACHE
+
         try:
-            self._start_add_table_layer(extent_mode=True)
+            options = self._ask_window_options()
+            if options is None:
+                return
+            if options["mode"] == MODE_CACHE:
+                self._start_window_cache(options)
+            elif options["mode"] == MODE_BINS:
+                self._start_binned_layer(options)
+            else:
+                self._start_add_table_layer(
+                    extent_mode=True,
+                    window=options.get("window"),
+                    topo_settings=options.get("topo"),
+                )
         except Exception as e:
             QMessageBox.information(
                 None,
@@ -791,6 +1028,7 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
             geo_column_type = (self.geom_type or "GEOGRAPHY").upper()
             srid = 4326
             if geo_column_type == "GEOMETRY":
+                # SRID 0 is a local Cartesian grid, not "unknown, assume 4326".
                 try:
                     srid = (
                         get_srid_from_table_geo_column(
@@ -804,10 +1042,10 @@ ORDER BY {column_name}"""  # nosec B608 - column_name is a fixed literal; values
                                 "geo_column": self.geom_column,
                             },
                         )
-                        or 4326
+                        or 0
                     )
                 except Exception:
-                    srid = 4326
+                    srid = 0
 
             dialog = SFSpatialFilterDialog(
                 connection_name=self.connection_name,

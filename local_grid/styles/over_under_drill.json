@@ -1,0 +1,10 @@
+{
+  "id": "over_under_drill",
+  "title": "Over / under-drill (diverging)",
+  "kind": "diverging",
+  "geometry": ["point"],
+  "field": "DEVIATION",
+  "default_tolerance": 1.0,
+  "ramp": "rdbu",
+  "description": "Diverging classes on a numeric deviation (DEVIATION, or a field you compute as ACTUAL_DEPTH - DESIGN_DEPTH). Values within +/- tolerance are neutral grey."
+}

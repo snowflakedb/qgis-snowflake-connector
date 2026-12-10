@@ -39,14 +39,18 @@ from ..helpers.data_base import (
 
 from .sf_feature_source import SFFeatureSource
 
+from ..helpers.utils import decodeUri as du
+from ..local_grid.large_data.window import parse_window, validate_window
 from ..helpers.utils import (
     get_authentification_information,
     get_or_create_connection_authcfg,
     get_qsettings,
+    set_uri_filter,
 )
 from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
 from ..helpers.wrapper import parse_uri
+from ..local_grid.crs_resolver import resolve_srid_crs
 from ..helpers.sql import (
     identifiers_equal,
     quote_identifier,
@@ -81,9 +85,18 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._wkb_type = None
         self._extent = None
         self._column_geom = None
+        # Default so createProvider() can inspect an invalid provider whose URI
+        # failed to parse (the early return below skips parse_uri's assignment).
+        self._geo_column_type = None
         self._fields = None
         self._feature_count = None
         self.filter_where_clause = None
+        # Original QGIS expression for the layer definition query (#138). The
+        # compiled Snowflake predicate lives in filter_where_clause; only the
+        # expression text is persisted in the URI so project reopen can
+        # recompile it safely.
+        self._subset_expression_raw = None
+        self._window = {}
         self._load_all_rows = False
         self._extent_mode = False
         # Last map-extent fetch cache: same render rectangle + filter reuses
@@ -107,7 +120,9 @@ class SFVectorDataProvider(QgsVectorDataProvider):
                 self._load_all_rows,
                 self._single_geom_layer,
                 self._extent_mode,
+                subset_filter,
             ) = parse_uri(uri)
+            self._subset_expression_raw = subset_filter or None
 
         except Exception as e:
             message = f"URI parse error: {e}"
@@ -121,8 +136,24 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             self._is_valid = False
             return
 
-        if self._srid:
-            self._crs = QgsCoordinateReferenceSystem.fromEpsgId(int(self._srid))
+        # Mine maps: optional time-window / equipment / survey-date filter.
+        # An unbounded or over-long GPS window is refused rather than loaded.
+        self._window = parse_window(du(uri).get("window"))
+        if self._window:
+            window_error = validate_window(self._window)
+            if window_error:
+                message = f"Invalid layer window: {window_error}"
+                QgsMessageLog.logMessage(
+                    message, "Snowflake Plugin", Qgis.MessageLevel.Warning
+                )
+                self.pushError(message)
+                self.setError(QgsError(message, "Snowflake"))
+                self._is_valid = False
+                return
+
+        if self._srid not in (None, ""):
+            # Mine-grid mapping first, then EPSG:<srid>, else invalid CRS.
+            self._crs = resolve_srid_crs(self._connection_name, self._srid)
         else:
             self._crs = QgsCoordinateReferenceSystem()
 
@@ -232,6 +263,12 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         self._provider_options = providerOptions
         self._flags = flags
         self._is_valid = True
+        # Apply a URI-persisted definition query after fields are available so
+        # project reopen restores the filter (#138).
+        if self._subset_expression_raw:
+            self._apply_subset_expression(
+                self._subset_expression_raw, update_feature_count=False
+            )
 
     @classmethod
     def providerKey(cls) -> str:
@@ -294,6 +331,20 @@ class SFVectorDataProvider(QgsVectorDataProvider):
 
         self._primary_key_is_valid = result
         return result
+
+    def styleStorageCapabilities(self):
+        """Offer "Save to database" in QGIS' style dialog when mine grids are on.
+
+        Only saving is advertised: a Python provider cannot return the style
+        list QGIS' own picker needs, so loading goes through the plugin dialog.
+        """
+        from ..local_grid import crs_resolver
+
+        if crs_resolver.is_enabled():
+            return Qgis.ProviderStyleStorageCapabilities(
+                Qgis.ProviderStyleStorageCapability.SaveToDatabase
+            )
+        return Qgis.ProviderStyleStorageCapabilities()
 
     def capabilities(self) -> QgsVectorDataProvider.Capabilities:
         base_capabilities = (
@@ -564,7 +615,7 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         "connection_name", "authcfg", "sql_query", "sql", "schema_name",
         "table_name", "srid", "geom_column", "geometry_type",
         "geo_column_type", "primary_key", "load_all_rows",
-        "single_geom_layer", "extent_mode",
+        "single_geom_layer", "extent_mode", "filter", "window",
     )
 
     @classmethod
@@ -681,16 +732,25 @@ class SFVectorDataProvider(QgsVectorDataProvider):
         return QgsFeatureIterator(SFFeatureIterator(SFFeatureSource(self), request))
 
     def subsetString(self) -> str:
+        """Return the user-facing definition query (QGIS expression).
+
+        The compiled Snowflake predicate used in SQL lives in
+        ``filter_where_clause``. QGIS persists filters via ``dataSourceUri()``,
+        which embeds the expression as a percent-encoded ``filter=`` token.
+        """
+        return self._subset_expression_raw or ""
+
+    def compiledSubsetString(self) -> typing.Optional[str]:
+        """Return the compiler-validated Snowflake WHERE predicate, if any."""
         return self.filter_where_clause
 
-    def setSubsetString(
-        self, subsetstring: str, updateFeatureCount: bool = True
+    def _apply_subset_expression(
+        self, subsetstring: str, update_feature_count: bool = True
     ) -> bool:
+        """Compile ``subsetstring`` and sync URI / in-memory filter state."""
         if subsetstring:
-            # The subset string is persisted verbatim in project files, so it
-            # is compiled through the whitelist expression compiler rather than
-            # trusted as raw SQL. Only a fully-compiled, quoted predicate is
-            # stored; anything else is refused.
+            # Project files and Query Builder text are attacker-influenceable,
+            # so only a fully-compiled, quoted predicate is kept for SQL.
             compiled = compile_expression_to_sql(subsetstring, self.fields())
             if not compiled:
                 QgsMessageLog.logMessage(
@@ -699,19 +759,30 @@ class SFVectorDataProvider(QgsVectorDataProvider):
                     "Snowflake Plugin",
                     Qgis.MessageLevel.Warning,
                 )
+                self._subset_expression_raw = None
+                self.filter_where_clause = None
+                self._uri = set_uri_filter(self._uri, None)
                 return False
+            self._subset_expression_raw = subsetstring
             self.filter_where_clause = compiled
-
-        if not subsetstring:
+            self._uri = set_uri_filter(self._uri, subsetstring)
+        else:
+            self._subset_expression_raw = None
             self.filter_where_clause = None
+            self._uri = set_uri_filter(self._uri, None)
 
-        if updateFeatureCount:
-            # We set this variable to None to trigger featuresCount()
-            # reloadData() is a private method, so we have to use it to force the featureCount() refresh.
+        if update_feature_count:
             self._feature_count = None
             self.reloadData()
 
         return True
+
+    def setSubsetString(
+        self, subsetstring: str, updateFeatureCount: bool = True
+    ) -> bool:
+        return self._apply_subset_expression(
+            subsetstring or "", update_feature_count=updateFeatureCount
+        )
 
     def supportsSubsetString(self) -> bool:
         return True
@@ -986,13 +1057,14 @@ class SFVectorDataProvider(QgsVectorDataProvider):
             return self._feature_count
 
         cheap = get_cheap_row_count(self._context_information)
-        if cheap is not None and not self.subsetString():
+        if cheap is not None and not self.compiledSubsetString():
             self._feature_count = cheap
             return self._feature_count
 
         where_clause = ""
-        if self.subsetString():
-            where_clause = f" WHERE {self.subsetString()}"  # nosec B608 - subsetString is compiler-validated
+        compiled_subset = self.compiledSubsetString()
+        if compiled_subset:
+            where_clause = f" WHERE {compiled_subset}"  # nosec B608 - compiledSubsetString is compiler-validated
         query = f"SELECT COUNT(*) FROM {self._from_clause}{where_clause}"  # nosec B608 - from_clause pre-quoted
         cur = self.connection_manager.execute_query(
             connection_name=self._connection_name,
@@ -1119,8 +1191,9 @@ class SFGeoVectorDataProvider(SFVectorDataProvider):
                         )
                     else:
                         where_parts.append(self._geometry_type_filter())
-                    if self.subsetString():
-                        where_parts.append(self.subsetString())  # nosec B608 - subsetString is compiler-validated & quoted in setSubsetString
+                    compiled_subset = self.compiledSubsetString()
+                    if compiled_subset:
+                        where_parts.append(compiled_subset)  # nosec B608 - compiledSubsetString is compiler-validated & quoted in setSubsetString
                     query = f"SELECT COUNT(*) FROM {self._from_clause}"  # nosec B608 - from_clause pre-quoted; geometry-type filter escaped in _geometry_type_filter
                     if where_parts:
                         query += " WHERE " + " AND ".join(where_parts)
@@ -1234,8 +1307,9 @@ class SFH3VectorDataProvider(SFVectorDataProvider):
 
                 query = f"SELECT COUNT(*) FROM {self._from_clause}"  # nosec B608 - from_clause pre-quoted
                 query += f' WHERE H3_IS_VALID_CELL({quote_identifier(self._column_geom)})'  # nosec B608 - identifier escaped via quote_identifier
-                if self.subsetString():
-                    query += f" AND {self.subsetString()}"  # nosec B608 - subsetString is compiler-validated & quoted in setSubsetString
+                compiled_subset = self.compiledSubsetString()
+                if compiled_subset:
+                    query += f" AND {compiled_subset}"  # nosec B608 - compiledSubsetString is compiler-validated & quoted in setSubsetString
 
                 cur = self.connection_manager.execute_query(
                     connection_name=self._connection_name,

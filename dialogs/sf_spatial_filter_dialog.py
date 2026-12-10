@@ -1,8 +1,10 @@
-"""Spatial filter dialog for downloading Snowflake data within a map extent.
+"""Spatial filter dialog for downloading Snowflake data within a map extent
+or intersecting a QGIS layer / selected-feature geometry.
 
 Lets users set an extent from the canvas, another layer, or by drawing a
-rectangle, add an optional SQL WHERE and row limit, then build a filtered
-SELECT using server-side ST_INTERSECTS.
+rectangle; or use the actual geometry of a project layer (or its selection).
+Optionally choose a spatial predicate, add a SQL WHERE and row limit, then
+build a filtered SELECT using server-side Snowflake spatial functions.
 """
 
 from __future__ import annotations
@@ -14,12 +16,18 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QLineEdit,
     QSpinBox,
+    QDoubleSpinBox,
+    QComboBox,
     QPushButton,
     QDialogButtonBox,
     QGroupBox,
     QTextEdit,
     QMessageBox,
     QInputDialog,
+    QRadioButton,
+    QButtonGroup,
+    QApplication,
+    QWidget,
 )
 from qgis.PyQt.QtCore import Qt
 from qgis.core import (
@@ -27,13 +35,20 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsProject,
+    QgsUnitTypes,
     QgsVectorLayer,
 )
-from qgis.gui import QgsMapToolExtent
+from qgis.gui import QgsMapToolExtent, QgsMapLayerComboBox
+
+from ..local_grid.crs_resolver import is_engineering_crs, resolve_srid_crs
 
 
 class SFSpatialFilterDialog(QDialog):
     """Dialog for spatially-filtered download from a Snowflake table."""
+
+    SOURCE_EXTENT = "extent"
+    SOURCE_LAYER = "layer"
+    SOURCE_SELECTION = "selection"
 
     def __init__(
         self,
@@ -51,16 +66,22 @@ class SFSpatialFilterDialog(QDialog):
         self.table = table
         self.geo_column = geo_column
         self.geo_column_type = (geo_column_type or "GEOGRAPHY").upper()
+        # GEOMETRY SRID 0 is a local Cartesian grid: keep it instead of
+        # defaulting to 4326 (which would mislabel the filter geometry).
+        default_srid = 0 if self.geo_column_type == "GEOMETRY" else 4326
         try:
-            self.srid = int(srid) if srid else 4326
+            self.srid = int(srid) if srid else default_srid
         except (TypeError, ValueError):
-            self.srid = 4326
+            self.srid = default_srid
         self.extent = None
         self._previous_map_tool = None
         self._extent_tool = None
+        self._filter_wkt = None
+        self._filter_info = None
+        self._updating_geometry = False
 
         self.setWindowTitle("Download with Spatial Filter")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
         self._build_ui()
 
     def _build_ui(self):
@@ -72,8 +93,24 @@ class SFSpatialFilterDialog(QDialog):
         )
         layout.addWidget(info)
 
+        source_group = QGroupBox("Spatial Filter Source")
+        source_layout = QVBoxLayout(source_group)
+        self.source_group = QButtonGroup(self)
+        self.radio_extent = QRadioButton("Bounding box (extent)")
+        self.radio_layer = QRadioButton("Use layer geometry")
+        self.radio_selection = QRadioButton("Use geometry of selected features")
+        self.radio_extent.setChecked(True)
+        for radio in (self.radio_extent, self.radio_layer, self.radio_selection):
+            self.source_group.addButton(radio)
+            source_layout.addWidget(radio)
+        self.radio_extent.toggled.connect(self._on_source_changed)
+        self.radio_layer.toggled.connect(self._on_source_changed)
+        self.radio_selection.toggled.connect(self._on_source_changed)
+        layout.addWidget(source_group)
+
         extent_group = QGroupBox("Spatial Extent")
         extent_layout = QVBoxLayout(extent_group)
+        self.extent_group = extent_group
 
         btn_layout = QHBoxLayout()
         self.btn_canvas = QPushButton("Use current map extent")
@@ -92,16 +129,84 @@ class SFSpatialFilterDialog(QDialog):
         self.ymin_edit = QLineEdit()
         self.xmax_edit = QLineEdit()
         self.ymax_edit = QLineEdit()
+        self.xmin_label = QLabel("xmin:")
+        self.ymin_label = QLabel("ymin:")
+        self.xmax_label = QLabel("xmax:")
+        self.ymax_label = QLabel("ymax:")
         for label, edit in [
-            ("xmin:", self.xmin_edit),
-            ("ymin:", self.ymin_edit),
-            ("xmax:", self.xmax_edit),
-            ("ymax:", self.ymax_edit),
+            (self.xmin_label, self.xmin_edit),
+            (self.ymin_label, self.ymin_edit),
+            (self.xmax_label, self.xmax_edit),
+            (self.ymax_label, self.ymax_edit),
         ]:
-            coord_layout.addWidget(QLabel(label))
+            coord_layout.addWidget(label)
             coord_layout.addWidget(edit)
         extent_layout.addLayout(coord_layout)
+        self._update_extent_labels()
         layout.addWidget(extent_group)
+
+        geometry_group = QGroupBox("Layer / Selection Geometry")
+        geometry_layout = QVBoxLayout(geometry_group)
+        self.geometry_group = geometry_group
+
+        layer_row = QHBoxLayout()
+        layer_row.addWidget(QLabel("Layer:"))
+        self.layer_combo = QgsMapLayerComboBox()
+        try:
+            from qgis.core import QgsMapLayerProxyModel
+
+            self.layer_combo.setFilters(QgsMapLayerProxyModel.VectorLayer)
+        except Exception:  # nosec B110 - leave default filters if proxy model missing
+            pass
+        self.layer_combo.layerChanged.connect(self._on_layer_changed)
+        layer_row.addWidget(self.layer_combo, stretch=1)
+        geometry_layout.addLayout(layer_row)
+
+        self.selection_label = QLabel("")
+        self.selection_label.setStyleSheet("color: #555;")
+        geometry_layout.addWidget(self.selection_label)
+
+        refresh_row = QHBoxLayout()
+        self.btn_refresh_geometry = QPushButton("Refresh geometry from layer")
+        self.btn_refresh_geometry.clicked.connect(self._refresh_filter_geometry)
+        refresh_row.addWidget(self.btn_refresh_geometry)
+        refresh_row.addStretch()
+        geometry_layout.addLayout(refresh_row)
+
+        self.geometry_status = QLabel("")
+        self.geometry_status.setWordWrap(True)
+        geometry_layout.addWidget(self.geometry_status)
+        layout.addWidget(geometry_group)
+
+        from ..helpers.spatial_predicate import PREDICATES, PREDICATE_LABELS
+
+        predicate_group = QGroupBox("Spatial Predicate")
+        predicate_layout = QVBoxLayout(predicate_group)
+        pred_row = QHBoxLayout()
+        pred_row.addWidget(QLabel("Predicate:"))
+        self.predicate_combo = QComboBox()
+        for code, label in zip(PREDICATES, PREDICATE_LABELS):
+            self.predicate_combo.addItem(label, code)
+        self.predicate_combo.setCurrentIndex(0)
+        self.predicate_combo.currentIndexChanged.connect(self._on_predicate_changed)
+        pred_row.addWidget(self.predicate_combo, stretch=1)
+        predicate_layout.addLayout(pred_row)
+
+        self.distance_row = QWidget()
+        distance_layout = QHBoxLayout(self.distance_row)
+        distance_layout.setContentsMargins(0, 0, 0, 0)
+        self.distance_label = QLabel("Distance:")
+        distance_layout.addWidget(self.distance_label)
+        self.distance_spin = QDoubleSpinBox()
+        self.distance_spin.setDecimals(3)
+        self.distance_spin.setRange(0.0, 1_000_000_000.0)
+        self.distance_spin.setValue(0.0)
+        self.distance_spin.valueChanged.connect(self._update_preview)
+        distance_layout.addWidget(self.distance_spin)
+        distance_layout.addStretch()
+        predicate_layout.addWidget(self.distance_row)
+        self._update_distance_ui()
+        layout.addWidget(predicate_group)
 
         filter_group = QGroupBox("Additional Filter")
         filter_layout = QVBoxLayout(filter_group)
@@ -123,7 +228,7 @@ class SFSpatialFilterDialog(QDialog):
 
         self.sql_preview = QTextEdit()
         self.sql_preview.setReadOnly(True)
-        self.sql_preview.setMaximumHeight(80)
+        self.sql_preview.setMaximumHeight(100)
         self.sql_preview.setStyleSheet("background-color: #f5f5f5;")
         layout.addWidget(QLabel("SQL Preview:"))
         layout.addWidget(self.sql_preview)
@@ -146,6 +251,8 @@ class SFSpatialFilterDialog(QDialog):
             edit.textChanged.connect(self._update_preview)
         self.limit_spin.valueChanged.connect(self._update_preview)
 
+        self._on_source_changed()
+        self._update_selection_label()
         self._update_preview()
 
     def _iface(self):
@@ -156,19 +263,189 @@ class SFSpatialFilterDialog(QDialog):
         except Exception:
             return None
 
+    def _filter_source(self) -> str:
+        if self.radio_layer.isChecked():
+            return self.SOURCE_LAYER
+        if self.radio_selection.isChecked():
+            return self.SOURCE_SELECTION
+        return self.SOURCE_EXTENT
+
+    def _uses_geometry_source(self) -> bool:
+        return self._filter_source() in (
+            self.SOURCE_LAYER,
+            self.SOURCE_SELECTION,
+        )
+
+    def _require_lonlat(self) -> bool:
+        return self.geo_column_type != "GEOMETRY"
+
+    def _target_crs(self) -> QgsCoordinateReferenceSystem:
+        """Table CRS; invalid for a GEOMETRY column with an unresolved SRID."""
+        if self.geo_column_type == "GEOMETRY":
+            return resolve_srid_crs(self.connection_name, self.srid)
+        return QgsCoordinateReferenceSystem("EPSG:4326")
+
+    def _is_local_xy(self) -> bool:
+        """True when the table coordinates are a local grid with no known CRS."""
+        crs = self._target_crs()
+        return self.geo_column_type == "GEOMETRY" and not crs.isValid()
+
+    def _on_source_changed(self, *_args):
+        use_extent = self._filter_source() == self.SOURCE_EXTENT
+        self.extent_group.setEnabled(use_extent)
+        self.geometry_group.setEnabled(not use_extent)
+        if not use_extent:
+            self._refresh_filter_geometry()
+        else:
+            self._filter_wkt = None
+            self._filter_info = None
+            self.geometry_status.setText("")
+            self._update_preview()
+        self._update_selection_label()
+
+    def _on_layer_changed(self, *_args):
+        self._update_selection_label()
+        if self._uses_geometry_source():
+            self._refresh_filter_geometry()
+
+    def _update_selection_label(self):
+        layer = self.layer_combo.currentLayer()
+        if layer is None or not isinstance(layer, QgsVectorLayer):
+            self.selection_label.setText("No vector layer selected.")
+            return
+        selected = layer.selectedFeatureCount()
+        total = layer.featureCount()
+        if selected > 0:
+            self.selection_label.setText(
+                f"{selected} selected of {total} features on “{layer.name()}”."
+            )
+        else:
+            self.selection_label.setText(
+                f"No selection on “{layer.name()}” ({total} features)."
+            )
+
+    def _refresh_filter_geometry(self, allow_simplify: bool = False):
+        if not self._uses_geometry_source() or self._updating_geometry:
+            return
+        layer = self.layer_combo.currentLayer()
+        selected_only = self._filter_source() == self.SOURCE_SELECTION
+        self._filter_wkt = None
+        self._filter_info = None
+
+        self._update_selection_label()
+        if layer is None or not isinstance(layer, QgsVectorLayer):
+            self.geometry_status.setText("Choose a vector layer.")
+            self._update_preview()
+            return
+
+        from ..helpers.geometry_filter import (
+            GeometryFilterError,
+            GeometryFilterTooLargeError,
+            collect_filter_geometry,
+        )
+
+        wait_cursor = getattr(
+            getattr(Qt, "CursorShape", Qt), "WaitCursor", Qt.WaitCursor
+        )
+        QApplication.setOverrideCursor(wait_cursor)
+        cursor_overridden = True
+        self._updating_geometry = True
+        retry_with_simplify = False
+        try:
+            wkt, info = collect_filter_geometry(
+                layer,
+                selected_only=selected_only,
+                target_crs=self._target_crs(),
+                require_lonlat=self._require_lonlat(),
+                allow_simplify=allow_simplify,
+                local_xy=self._is_local_xy(),
+            )
+            self._filter_wkt = wkt
+            self._filter_info = info
+            status = (
+                f"Ready: {info.feature_count} feature(s), "
+                f"{info.wkb_type_name or 'geometry'}, "
+                f"{info.wkt_chars:,} WKT characters"
+            )
+            if info.simplified:
+                status += (
+                    f" (simplified, tolerance={info.simplify_tolerance})"
+                )
+            self.geometry_status.setText(status)
+        except GeometryFilterTooLargeError as exc:
+            self.geometry_status.setText(str(exc))
+            # Ask once for simplify consent when the user has not already
+            # opted in for this refresh.
+            if not allow_simplify:
+                # Drop the wait cursor while the modal prompt is open.
+                QApplication.restoreOverrideCursor()
+                cursor_overridden = False
+                reply = QMessageBox.question(
+                    self,
+                    "Simplify filter geometry?",
+                    f"{exc}\n\n"
+                    "Simplify the geometry so it fits? "
+                    "Intersection results near boundaries may become approximate.",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    retry_with_simplify = True
+        except GeometryFilterError as exc:
+            self.geometry_status.setText(str(exc))
+        except Exception as exc:
+            self.geometry_status.setText(f"Could not build filter geometry: {exc}")
+        finally:
+            self._updating_geometry = False
+            if cursor_overridden:
+                QApplication.restoreOverrideCursor()
+            self._update_preview()
+
+        if retry_with_simplify:
+            self._refresh_filter_geometry(allow_simplify=True)
+
+    def _extent_crs_authid(self) -> str:
+        if self._is_local_xy():
+            return "local XY"
+        crs = self._target_crs()
+        authid = crs.authid() if crs is not None and crs.isValid() else ""
+        return authid or crs.description() or "EPSG:4326"
+
+    def _update_extent_labels(self):
+        authid = self._extent_crs_authid()
+        self.xmin_label.setText(f"xmin ({authid}):")
+        self.ymin_label.setText(f"ymin ({authid}):")
+        self.xmax_label.setText(f"xmax ({authid}):")
+        self.ymax_label.setText(f"ymax ({authid}):")
+
     def _set_extent_fields(self, extent: QgsRectangle) -> None:
         self.xmin_edit.setText(f"{extent.xMinimum():.6f}")
         self.ymin_edit.setText(f"{extent.yMinimum():.6f}")
         self.xmax_edit.setText(f"{extent.xMaximum():.6f}")
         self.ymax_edit.setText(f"{extent.yMaximum():.6f}")
 
-    def _transform_extent_to_wgs84(
+    def _transform_extent_to_target_crs(
         self, extent: QgsRectangle, source_crs
     ) -> QgsRectangle:
-        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
-        if source_crs is not None and source_crs.isValid() and source_crs != wgs84:
+        target_crs = self._target_crs()
+        if (
+            source_crs is not None
+            and source_crs.isValid()
+            and target_crs is not None
+            and target_crs.isValid()
+            and source_crs != target_crs
+        ):
+            if is_engineering_crs(source_crs) != is_engineering_crs(target_crs):
+                raise ValueError(
+                    f"{source_crs.authid() or source_crs.description()} cannot be "
+                    f"converted to the table CRS "
+                    f"({target_crs.authid() or target_crs.description()}): one is "
+                    f"a local Cartesian grid. Set the project CRS to the mine "
+                    f"grid first."
+                )
             transform = QgsCoordinateTransform(
-                source_crs, wgs84, QgsProject.instance()
+                source_crs, target_crs, QgsProject.instance()
             )
             return transform.transformBoundingBox(extent)
         return extent
@@ -179,7 +456,7 @@ class SFSpatialFilterDialog(QDialog):
             if iface is None or iface.mapCanvas() is None:
                 raise RuntimeError("No map canvas is available.")
             canvas = iface.mapCanvas()
-            extent = self._transform_extent_to_wgs84(
+            extent = self._transform_extent_to_target_crs(
                 canvas.extent(), canvas.mapSettings().destinationCrs()
             )
             self._set_extent_fields(extent)
@@ -220,7 +497,7 @@ class SFSpatialFilterDialog(QDialog):
                     "The selected layer has an empty extent.",
                 )
                 return
-            extent = self._transform_extent_to_wgs84(extent, layer.crs())
+            extent = self._transform_extent_to_target_crs(extent, layer.crs())
             self._set_extent_fields(extent)
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Could not use layer extent: {e}")
@@ -247,7 +524,7 @@ class SFSpatialFilterDialog(QDialog):
             iface = self._iface()
             canvas = iface.mapCanvas() if iface is not None else None
             if canvas is not None:
-                extent = self._transform_extent_to_wgs84(
+                extent = self._transform_extent_to_target_crs(
                     extent, canvas.mapSettings().destinationCrs()
                 )
                 if self._previous_map_tool is not None:
@@ -255,6 +532,8 @@ class SFSpatialFilterDialog(QDialog):
                 elif self._extent_tool is not None:
                     canvas.unsetMapTool(self._extent_tool)
             self._set_extent_fields(extent)
+        except ValueError as e:
+            QMessageBox.warning(self, "Error", f"Could not use drawn extent: {e}")
         finally:
             self._extent_tool = None
             self._previous_map_tool = None
@@ -273,28 +552,57 @@ class SFSpatialFilterDialog(QDialog):
     def _has_complete_extent(self) -> bool:
         return all(self._extent_coords())
 
-    def _update_preview(self, *args):
-        self.sql_preview.setPlainText(self.build_sql())
+    def _has_geometry_filter(self) -> bool:
+        return self._uses_geometry_source() and bool(self._filter_wkt)
 
-    def _spatial_predicate(self, quoted_geom: str, wkt: str) -> str:
+    def _selected_predicate(self) -> str:
+        data = self.predicate_combo.currentData()
+        if data:
+            return str(data)
+        return "ST_INTERSECTS"
+
+    def _distance_units_label(self) -> str:
         if self.geo_column_type == "GEOMETRY":
-            srid = self.srid if self.srid else 0
-            if srid:
-                return (
-                    f"ST_INTERSECTS({quoted_geom}, "
-                    f"ST_GEOMETRYFROMWKT('{wkt}', {int(srid)}))"
-                )
-            return (
-                f"ST_INTERSECTS({quoted_geom}, ST_GEOMETRYFROMWKT('{wkt}'))"
-            )
-        if self.geo_column_type in ("NUMBER", "TEXT"):
-            return (
-                f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY({quoted_geom}), "
-                f"TO_GEOGRAPHY('{wkt}'))"
-            )
-        return f"ST_INTERSECTS({quoted_geom}, TO_GEOGRAPHY('{wkt}'))"
+            crs = self._target_crs()
+            if crs.isValid():
+                return QgsUnitTypes.toString(crs.mapUnits())
+            return "grid units"
+        return "meters"
 
-    def build_sql(self):
+    def _update_distance_ui(self):
+        is_dwithin = self._selected_predicate() == "ST_DWITHIN"
+        self.distance_row.setVisible(is_dwithin)
+        self.distance_label.setText(
+            f"Distance ({self._distance_units_label()}):"
+        )
+
+    def _on_predicate_changed(self, *_args):
+        self._update_distance_ui()
+        self._update_preview()
+
+    def _update_preview(self, *args):
+        self.sql_preview.setPlainText(self.build_sql(preview=True))
+
+    def _spatial_predicate(
+        self, quoted_geom: str, wkt: str, preview: bool = False
+    ) -> str:
+        from ..helpers.geometry_filter import format_wkt_sql_literal
+        from ..helpers.spatial_predicate import build_spatial_predicate
+
+        literal = format_wkt_sql_literal(wkt, preview=preview)
+        distance = None
+        if self._selected_predicate() == "ST_DWITHIN":
+            distance = self.distance_spin.value()
+        return build_spatial_predicate(
+            quoted_geom,
+            literal,
+            self.geo_column_type,
+            self.srid,
+            predicate=self._selected_predicate(),
+            distance=distance,
+        )
+
+    def build_sql(self, preview: bool = False):
         from ..helpers.sql import quote_identifier, predicate_has_statement_breakers
 
         qs = quote_identifier(self.schema)
@@ -304,19 +612,34 @@ class SFSpatialFilterDialog(QDialog):
         sql = f"SELECT * FROM {qs}.{qt}"  # nosec B608 - identifiers escaped via quote_identifier
 
         conditions = []
-        xmin, ymin, xmax, ymax = self._extent_coords()
-        if all([xmin, ymin, xmax, ymax]):
-            try:
-                coords = [float(v) for v in (xmin, ymin, xmax, ymax)]
-            except ValueError:
-                coords = None
-            if coords is not None:
-                x0, y0, x1, y1 = coords
-                wkt = (
-                    f"POLYGON(({x0} {y0}, {x1} {y0}, "
-                    f"{x1} {y1}, {x0} {y1}, {x0} {y0}))"
-                )
-                conditions.append(self._spatial_predicate(qg, wkt))
+        try:
+            if self._uses_geometry_source():
+                if self._filter_wkt:
+                    conditions.append(
+                        self._spatial_predicate(
+                            qg, self._filter_wkt, preview=preview
+                        )
+                    )
+            else:
+                xmin, ymin, xmax, ymax = self._extent_coords()
+                if all([xmin, ymin, xmax, ymax]):
+                    try:
+                        coords = [float(v) for v in (xmin, ymin, xmax, ymax)]
+                    except ValueError:
+                        coords = None
+                    if coords is not None:
+                        x0, y0, x1, y1 = coords
+                        wkt = (
+                            f"POLYGON(({x0} {y0}, {x1} {y0}, "
+                            f"{x1} {y1}, {x0} {y1}, {x0} {y0}))"
+                        )
+                        conditions.append(
+                            self._spatial_predicate(qg, wkt, preview=preview)
+                        )
+        except ValueError as exc:
+            if preview:
+                return f"-- {exc}"
+            raise
 
         where_clause = self.where_edit.toPlainText().strip()
         if where_clause and not predicate_has_statement_breakers(where_clause):
@@ -334,21 +657,65 @@ class SFSpatialFilterDialog(QDialog):
     def _validate_and_accept(self):
         from ..helpers.sql import predicate_has_statement_breakers
 
-        has_extent = self._has_complete_extent()
         where_clause = self.where_edit.toPlainText().strip()
         has_where = bool(where_clause)
-        if not has_extent and not has_where:
-            reply = QMessageBox.question(
-                self,
-                "No filter selected",
-                "No spatial extent or WHERE clause is set. "
-                "The query may scan the whole table (subject to the row limit).\n\n"
-                "Continue anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
+
+        if self._selected_predicate() == "ST_DWITHIN":
+            if self.distance_spin.value() <= 0:
+                QMessageBox.warning(
+                    self,
+                    "Distance required",
+                    "ST_DWITHIN requires a Distance greater than zero "
+                    f"({self._distance_units_label()}).",
+                )
                 return
+
+        if self._uses_geometry_source():
+            if not self._filter_wkt:
+                # Attempt one more refresh in case the user just selected features.
+                self._refresh_filter_geometry()
+            if not self._filter_wkt:
+                QMessageBox.warning(
+                    self,
+                    "No filter geometry",
+                    self.geometry_status.text()
+                    or "Could not build a filter geometry from the chosen layer "
+                    "or selection. Choose another layer, select features, "
+                    "or switch to a bounding-box filter.",
+                )
+                return
+        else:
+            has_extent = self._has_complete_extent()
+            if not has_extent and not has_where:
+                reply = QMessageBox.question(
+                    self,
+                    "No filter selected",
+                    "No spatial extent or WHERE clause is set. "
+                    "The query may scan the whole table (subject to the row limit).\n\n"
+                    "Continue anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            if has_extent:
+                try:
+                    coords = [float(v) for v in self._extent_coords()]
+                except ValueError:
+                    QMessageBox.warning(
+                        self,
+                        "Invalid extent",
+                        "Extent coordinates must be numbers.",
+                    )
+                    return
+                if coords[0] >= coords[2] or coords[1] >= coords[3]:
+                    QMessageBox.warning(
+                        self,
+                        "Invalid extent",
+                        "Extent must have xmin < xmax and ymin < ymax.",
+                    )
+                    return
+
         if has_where and predicate_has_statement_breakers(where_clause):
             QMessageBox.warning(
                 self,
@@ -358,23 +725,13 @@ class SFSpatialFilterDialog(QDialog):
                 "as UNION). Please provide a single boolean predicate.",
             )
             return
-        if has_extent:
-            try:
-                coords = [float(v) for v in self._extent_coords()]
-            except ValueError:
-                QMessageBox.warning(
-                    self,
-                    "Invalid extent",
-                    "Extent coordinates must be numbers.",
-                )
-                return
-            if coords[0] >= coords[2] or coords[1] >= coords[3]:
-                QMessageBox.warning(
-                    self,
-                    "Invalid extent",
-                    "Extent must have xmin < xmax and ymin < ymax.",
-                )
-                return
+
+        try:
+            # Build once so ValueError from the predicate helper surfaces here.
+            self.build_sql(preview=False)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid spatial predicate", str(exc))
+            return
         self.accept()
 
     def get_parameters(self):
@@ -383,7 +740,7 @@ class SFSpatialFilterDialog(QDialog):
             "schema": self.schema,
             "table": self.table,
             "geo_column": self.geo_column,
-            "sql": self.build_sql(),
+            "sql": self.build_sql(preview=False),
             "limit": self.limit_spin.value(),
         }
 

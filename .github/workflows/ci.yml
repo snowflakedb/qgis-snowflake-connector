@@ -46,8 +46,29 @@ jobs:
       - name: Run map-extent / Cortex / spatial-filter tests
         run: python test/test_extent_mode_and_cortex.py -v
 
+      - name: Run geometry-filter / spatial-select tests
+        run: python test/test_geometry_filter.py -v
+
       - name: Run plugin-improvement tests
         run: python test/test_plugin_improvements.py -v
+
+      - name: Run local grid (mine grid) tests
+        run: python test/test_local_grid.py -v
+
+      - name: Run Snowflake Agent dock tests
+        run: python test/test_agent_dock.py -v
+
+      - name: Run large-data window / bins / cache tests
+        run: python test/test_large_data.py -v
+
+      - name: Run imagery underlay tests
+        run: python test/test_imagery.py -v
+
+      - name: Run mine-map styles, atlas and template tests
+        run: python test/test_mine_styles.py -v
+
+      - name: Run mine-map sharing tests (styles and project storage)
+        run: python test/test_mine_sharing.py -v
 
       - name: Run repository precheck tests
         run: python test/test_precheck_repo.py -v

@@ -810,11 +810,15 @@ class TestPhase3PredicateInjection(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("compile_expression_to_sql(", content)
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("compile_expression_to_sql(subsetstring", body)
         self.assertNotIn("WHERE {subsetstring} LIMIT 0", body)
+        # setSubsetString delegates to the compiler path.
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_import_where_clause_is_guarded(self):
         """SNOW-3712086: the free-text WHERE clause must be validated before it
@@ -825,11 +829,14 @@ class TestPhase3PredicateInjection(unittest.TestCase):
         self.assertIn("predicate_has_statement_breakers", content)
         self.assertIn("QgsProcessingException", content)
         guard_idx = content.index("predicate_has_statement_breakers(where)")
-        append_idx = content.index('sql += f" WHERE {where}"')
+        append_idx = content.index('conditions.append(f"({where})")')
         self.assertLess(
             guard_idx, append_idx,
             "WHERE clause must be validated before being appended",
         )
+        # Combined WHERE is only built after the user clause is guarded.
+        join_idx = content.index('sql += " WHERE " + " AND ".join(conditions)')
+        self.assertLess(guard_idx, join_idx)
 
     def test_spatial_filter_where_clause_is_guarded(self):
         """Spatial-filter free-text WHERE must be validated before it is
@@ -1319,11 +1326,14 @@ class TestProviderLifecycle(unittest.TestCase):
         content = (ROOT / "providers" / "sf_vector_data_provider.py").read_text(
             encoding="utf-8"
         )
-        idx = content.index("def setSubsetString(")
+        idx = content.index("def _apply_subset_expression(")
         next_def = content.index("\n    def ", idx + 1)
         body = content[idx:next_def]
         self.assertIn("self._feature_count = None", body)
         self.assertIn("self.reloadData()", body)
+        set_idx = content.index("def setSubsetString(")
+        set_body = content[set_idx : content.index("\n    def ", set_idx + 1)]
+        self.assertIn("_apply_subset_expression(", set_body)
 
     def test_geometry_insert_sql_null_handling(self):
         """get_geometry_insert_sql must return 'NULL' for empty hex strings."""
@@ -1414,6 +1424,8 @@ class TestUIBoundary(unittest.TestCase):
             "sf_spatial_filter_dialog.py",
             "sf_ask_dialog.py",
             "sf_map_brief_dialog.py",
+            "sf_window_dialog.py",
+            "sf_imagery_dialog.py",
         }
         for py_file in sorted(dialogs_dir.glob("*.py")):
             if py_file.name in skip:
@@ -2252,6 +2264,29 @@ class TestFeatureCachePoisoning(unittest.TestCase):
             "                    self._provider._features.append(QgsFeature(f))",
             content,
         )
+
+    def test_cache_gate_rejects_partial_requests(self):
+        """NoGeometry and attribute-subset scans must not fill the shared cache.
+
+        Graduated/categorized classification issues exactly that request, and
+        caching it drops geometry from every later render.
+        """
+        content = self._iterator_content()
+        idx = content.index("self._should_cache_features = (")
+        block = content[idx:idx + 500]
+        self.assertIn("and not self._request_no_geometry", block)
+        self.assertIn("and not self._partial_attributes", block)
+        self.assertLess(
+            content.index("self._request_no_geometry = ("),
+            idx,
+        )
+
+    def test_cacheable_fetch_resets_shared_feature_list(self):
+        """A full load must start from an empty list so index N stays fid N."""
+        content = self._iterator_content()
+        idx = content.index("if self._should_cache_features:")
+        window = content[idx:idx + 250]
+        self.assertIn("self._provider._features = []", window)
 
 
 class TestGeometryTypeCountFilter(unittest.TestCase):

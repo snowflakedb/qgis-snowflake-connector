@@ -1,6 +1,7 @@
 from datetime import datetime
 import re
-from typing import Dict
+from typing import Dict, Optional
+from urllib.parse import quote, unquote
 from qgis.PyQt.QtCore import QSettings
 import os
 from qgis.PyQt.QtWidgets import QMessageBox
@@ -471,6 +472,12 @@ def decodeUri(uri: str) -> Dict[str, str]:
         "load_all_rows",
         "single_geom_layer",
         "extent_mode",
+        # Layer definition query / Query Builder expression (#138). Value is
+        # percent-encoded so spaces and ``=`` cannot break the key= tokenizer.
+        "filter",
+        # Time-window / equipment / survey-date filter (mine maps). Percent-
+        # encoded JSON, decoded by local_grid.large_data.window.parse_window.
+        "window",
     ]
     matches = re.findall(
         f"({'|'.join(supported_keys)})=(.*?) *?(?={'|'.join(supported_keys)}=|$)",
@@ -485,7 +492,25 @@ def decodeUri(uri: str) -> Dict[str, str]:
         resolved = resolve_authcfg_connection_name(params["authcfg"])
         if resolved:
             params["connection_name"] = resolved
+    if "filter" in params:
+        params["filter"] = unquote(params["filter"])
     return params
+
+
+def encode_uri_filter_value(expression: str) -> str:
+    """Percent-encode a layer filter expression for embedding in a URI."""
+    return quote(expression or "", safe="")
+
+
+def set_uri_filter(uri: str, expression: Optional[str]) -> str:
+    """Return ``uri`` with ``filter=`` replaced or removed.
+
+    The expression is percent-encoded so it cannot collide with other URI keys.
+    """
+    cleaned = re.sub(r"(?:^|\s)filter=[^\s]*", "", uri or "").strip()
+    if not expression:
+        return cleaned
+    return f"{cleaned} filter={encode_uri_filter_value(expression)}".strip()
 
 
 def get_path_nodes(path: str):

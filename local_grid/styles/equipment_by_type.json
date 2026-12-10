@@ -1,0 +1,8 @@
+{
+  "id": "equipment_by_type",
+  "title": "Equipment by type",
+  "kind": "categorized",
+  "geometry": ["point"],
+  "field": "TYPE",
+  "description": "Categorized markers (TRUCK, SHOVEL, DRILL, DOZER, GRADER); other values use the default marker."
+}

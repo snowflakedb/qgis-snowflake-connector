@@ -1,8 +1,9 @@
-from typing import Dict
+from typing import Dict, Tuple
 from qgis.core import QgsProviderMetadata
 
 from ..helpers.utils import decodeUri as du
-from ..helpers.utils import connection_uri_token
+from ..helpers.utils import connection_uri_token, encode_uri_filter_value
+from ..local_grid.large_data.window import encode_window, parse_window
 
 from .sf_vector_data_provider import SFVectorDataProvider
 
@@ -57,4 +58,49 @@ class SFMetadataProvider(QgsProviderMetadata):
             uri += " load_all_rows=1"
         if parts.get("single_geom_layer") in ("1", 1, True, "true", "True"):
             uri += " single_geom_layer=1"
+        filter_expr = parts.get("filter") or ""
+        if filter_expr:
+            uri += f" filter={encode_uri_filter_value(filter_expr)}"
+        window = parse_window(parts.get("window"))
+        if window:
+            uri += f" window={encode_window(window)}"
         return uri
+
+    # --- Shared layer styles (mine grids; see local_grid/sharing) -----------
+    # ``listStyles`` is intentionally not overridden: a Python override cannot
+    # return the id/name lists to QGIS. The plugin dialog lists styles instead.
+
+    def saveStyle(
+        self, uri, qmlStyle, sldStyle, styleName, styleDescription,
+        uiFileContent, useAsDefault, errCause,
+    ) -> bool:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.save_style(
+            uri, qmlStyle, sldStyle, styleName, styleDescription, useAsDefault
+        )
+
+    def loadStyle(self, uri, errCause) -> str:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.load_style(uri)
+
+    def loadStoredStyle(self, uri, styleName, errCause) -> Tuple[str, str, str]:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.load_stored_style(uri)
+
+    def getStyleById(self, uri, styleId, errCause) -> str:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.get_style_by_id(uri, styleId)
+
+    def styleExists(self, uri, styleId) -> Tuple[bool, str]:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.style_exists(uri, styleId)
+
+    def deleteStyleById(self, uri, styleId, errCause) -> bool:
+        from ..local_grid.sharing import style_hooks
+
+        return style_hooks.delete_style(uri, styleId)

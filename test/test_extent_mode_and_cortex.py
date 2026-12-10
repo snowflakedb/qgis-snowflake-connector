@@ -18,6 +18,65 @@ def _read(filename: str) -> str:
         return f.read()
 
 
+def _ensure_qgis_stub(testcase: unittest.TestCase) -> None:
+    """Register minimal qgis stubs so helpers can import without QGIS installed.
+
+    No-op when a real ``qgis`` package is already importable. Restores
+    ``sys.modules`` via ``addCleanup`` so other tests are not perturbed.
+    """
+    import types
+
+    try:
+        import qgis  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    names = (
+        "qgis",
+        "qgis.core",
+        "qgis.PyQt",
+        "qgis.PyQt.QtCore",
+        "qgis.PyQt.QtWidgets",
+    )
+    saved = {n: sys.modules.get(n) for n in names}
+
+    def _restore():
+        for n, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = prev
+
+    testcase.addCleanup(_restore)
+
+    qgis = types.ModuleType("qgis")
+    core = types.ModuleType("qgis.core")
+    core.QgsApplication = type("QgsApplication", (), {})
+    core.QgsAuthMethodConfig = type("QgsAuthMethodConfig", (), {})
+    core.QgsMessageLog = type(
+        "QgsMessageLog", (), {"logMessage": staticmethod(lambda *a, **k: None)}
+    )
+    core.Qgis = type(
+        "Qgis", (), {"MessageLevel": type("MessageLevel", (), {"Warning": 1})}
+    )
+    qgis.core = core
+    pyqt = types.ModuleType("qgis.PyQt")
+    qtcore = types.ModuleType("qgis.PyQt.QtCore")
+    qtcore.QSettings = type("QSettings", (), {})
+    pyqt.QtCore = qtcore
+    qtwidgets = types.ModuleType("qgis.PyQt.QtWidgets")
+    qtwidgets.QMessageBox = type("QMessageBox", (), {})
+    qtwidgets.QWidget = type("QWidget", (), {})
+    pyqt.QtWidgets = qtwidgets
+    qgis.PyQt = pyqt
+    sys.modules["qgis"] = qgis
+    sys.modules["qgis.core"] = core
+    sys.modules["qgis.PyQt"] = pyqt
+    sys.modules["qgis.PyQt.QtCore"] = qtcore
+    sys.modules["qgis.PyQt.QtWidgets"] = qtwidgets
+
+
 class TestExtentModeUri(unittest.TestCase):
     """URI parsing and provider wiring for extent_mode (#106)."""
 
@@ -78,8 +137,10 @@ class TestExtentModeIterator(unittest.TestCase):
     def test_extent_mode_uses_limit_not_sample(self):
         iterator = _read("providers/sf_feature_iterator.py")
         self.assertIn("if self._use_extent_style_fetch:", iterator)
+        self.assertIn("if self._extent_mode:", iterator)
         self.assertIn("LIMIT {int(limit_n)}", iterator)
-        # SAMPLE remains for the non-extent limited path.
+        # Limited viewport samples inside the extent; global SAMPLE remains.
+        self.assertIn("SAMPLE ({int(limit_n)} ROWS)", iterator)
         self.assertIn("SAMPLE ({sample_n} ROWS)", iterator)
 
     def test_extent_mode_never_writes_shared_cache(self):
@@ -93,7 +154,7 @@ class TestExtentModeIterator(unittest.TestCase):
         self.assertIn("def _build_extent_cache_key", iterator)
 
     def test_limited_viewport_uses_extent_style_fetch(self):
-        """Oversized sampled layers re-fetch the canvas rect with LIMIT + cache."""
+        """Oversized sampled layers re-fetch the canvas rect with SAMPLE + cache."""
         iterator = _read("providers/sf_feature_iterator.py")
         self.assertIn("self._viewport_candidate", iterator)
         self.assertIn("self._use_extent_style_fetch", iterator)
@@ -174,6 +235,174 @@ class TestAttributeOnlyLayers(unittest.TestCase):
         self.assertIn("_start_add_attribute_table_layer", data_item)
         self.assertIn('geom_column= geometry_type= geo_column_type=', data_item)
         self.assertNotIn("cannot be displayed on the map", data_item)
+
+
+class TestLargeDatasetDialog(unittest.TestCase):
+    """Four-button oversized spatial dialog (#135 / #137)."""
+
+    def setUp(self):
+        _ensure_qgis_stub(self)
+
+    def test_choice_enum_has_extent_options(self):
+        from helpers.messages import LargeDatasetChoice
+
+        self.assertEqual(LargeDatasetChoice.SAMPLE_EXTENT.value, 3)
+        self.assertEqual(LargeDatasetChoice.EXTENT_MODE.value, 4)
+
+    def test_dialog_text_mentions_sample_and_extent_mode(self):
+        from helpers.messages import large_spatial_dataset_dialog_text
+
+        with_canvas = large_spatial_dataset_dialog_text(50, True)
+        self.assertIn("Load sample of visible extent", with_canvas)
+        self.assertIn("ST_INTERSECTS", with_canvas)
+        self.assertIn("Load with live map-extent loading", with_canvas)
+        self.assertIn("re-samples", with_canvas)
+        no_canvas = large_spatial_dataset_dialog_text(50, False)
+        self.assertIn("fall back", no_canvas)
+
+    def test_browser_wires_extent_choices(self):
+        data_item = _read("entities/sf_data_item.py")
+        self.assertIn("LargeDatasetChoice.EXTENT_MODE", data_item)
+        self.assertIn("LargeDatasetChoice.SAMPLE_EXTENT", data_item)
+        self.assertIn("large_spatial_dataset_dialog_text", data_item)
+        self.assertNotIn('"Add with map-extent loading".', data_item)
+
+    def test_dsm_wires_extent_choices(self):
+        dsm = _read("dialogs/sf_data_source_manager_widget.py")
+        self.assertIn("LargeDatasetChoice.EXTENT_MODE", dsm)
+        self.assertIn("large_spatial_dataset_dialog_text", dsm)
+
+    def test_attribute_table_keeps_non_spatial_dialog(self):
+        data_item = _read("entities/sf_data_item.py")
+        self.assertIn("spatial=False", data_item)
+
+    def test_toolbar_tooltip_and_message_bar(self):
+        plugin = _read("qgis_snowflake_connector.py")
+        self.assertIn("fetch only the visible map area", plugin)
+        self.assertIn("Map-extent loading on", plugin)
+        self.assertIn("uri_has_extent_mode", plugin)
+
+
+class TestExecuteSqlPrefill(unittest.TestCase):
+
+    """Prefill Execute SQL from a Browser table node (#134)."""
+
+    def test_prefill_helper_quotes_identifiers(self):
+        # Exercise the same quoting rules as _prefill_select_star without
+        # importing the QGIS dialog module (relative-import package layout).
+        def prefill(context):
+            if not context:
+                return ""
+            schema = context.get("schema_name") or ""
+            table = context.get("table_name") or ""
+            if not schema or not table:
+                return ""
+            qs = '"' + str(schema).replace('"', '""') + '"'
+            qt = '"' + str(table).replace('"', '""') + '"'
+            return f"SELECT * FROM {qs}.{qt}"
+
+        self.assertEqual(
+            prefill({"schema_name": "PUBLIC", "table_name": "CITIES"}),
+            'SELECT * FROM "PUBLIC"."CITIES"',
+        )
+        self.assertEqual(
+            prefill({"schema_name": 'weird"schema', "table_name": "T"}),
+            'SELECT * FROM "weird""schema"."T"',
+        )
+        self.assertEqual(prefill({"schema_name": "PUBLIC"}), "")
+        self.assertEqual(prefill({"connection_name": "c"}), "")
+        self.assertEqual(prefill(None), "")
+
+    def test_dialog_init_calls_prefill(self):
+        dialog = _read("dialogs/sf_sql_query_dialog.py")
+        self.assertIn("_prefill_select_star", dialog)
+        self.assertIn("SELECT * FROM", dialog)
+        self.assertIn('replace(\'"\', \'""\')', dialog)
+
+
+class TestSubsetFilterPersistence(unittest.TestCase):
+
+    """Layer definition query / filter persistence in the provider URI (#138)."""
+
+    def setUp(self):
+        _ensure_qgis_stub(self)
+
+    def test_decode_uri_supports_filter(self):
+        from helpers.utils import decodeUri, set_uri_filter, encode_uri_filter_value
+
+        expr = "OWNER = 'Acme Corp'"
+        uri = (
+            "connection_name=c schema_name=s table_name=t "
+            f"filter={encode_uri_filter_value(expr)}"
+        )
+        parts = decodeUri(uri)
+        self.assertEqual(parts.get("filter"), expr)
+
+        cleared = set_uri_filter(uri, None)
+        self.assertNotIn("filter=", cleared)
+        roundtrip = set_uri_filter(cleared, expr)
+        self.assertEqual(decodeUri(roundtrip).get("filter"), expr)
+
+    def test_filter_with_quotes_round_trips(self):
+        from helpers.utils import decodeUri, set_uri_filter
+
+        expr = "\"Interest Holder\" = 'O''Brien'"
+        uri = set_uri_filter("connection_name=c table_name=t", expr)
+        self.assertEqual(decodeUri(uri).get("filter"), expr)
+
+    def test_wrapper_returns_subset_filter(self):
+        wrapper = _read("helpers/wrapper.py")
+        self.assertIn('subset_filter = parsed_uri.get("filter")', wrapper)
+        self.assertIn("subset_filter,", wrapper)
+
+    def test_parse_uri_callers_unpack_subset_filter(self):
+        for path in (
+            "entities/sf_dynamic_connection_combo_box_widget.py",
+            "qgis_snowflake_connector_algorithm.py",
+            "providers/sf_vector_data_provider.py",
+        ):
+            content = _read(path)
+            self.assertIn(
+                "subset_filter",
+                content,
+                f"{path} must unpack subset_filter from parse_uri",
+            )
+
+    def test_provider_persists_filter_in_uri(self):
+        provider = _read("providers/sf_vector_data_provider.py")
+        self.assertIn("_subset_expression_raw", provider)
+        self.assertIn("compiledSubsetString", provider)
+        self.assertIn("set_uri_filter", provider)
+        self.assertIn('"filter"', provider)
+
+    def test_metadata_encode_uri_includes_filter(self):
+        meta = _read("providers/sf_metadata_provider.py")
+        self.assertIn("encode_uri_filter_value", meta)
+        self.assertIn("filter=", meta)
+
+    def test_sql_paths_use_compiled_subset(self):
+        provider = _read("providers/sf_vector_data_provider.py")
+        iterator = _read("providers/sf_feature_iterator.py")
+        self.assertIn("compiledSubsetString()", provider)
+        self.assertIn("compiledSubsetString()", iterator)
+        # User-facing subsetString must not be concatenated into SQL.
+        self.assertNotIn("WHERE {self.subsetString()}", provider)
+        self.assertNotIn("where_clause_list.append(self._provider.subsetString())", iterator)
+
+    def test_toggle_extent_mode_preserves_filter(self):
+        from helpers.toolbar import toggle_extent_mode_uri
+        from helpers.utils import decodeUri, set_uri_filter
+
+        expr = "OWNER = 'Acme'"
+        base = set_uri_filter(
+            "connection_name=c schema_name=s table_name=t", expr
+        )
+        on = toggle_extent_mode_uri(base)
+        self.assertIn("extent_mode=1", on)
+        self.assertEqual(decodeUri(on).get("filter"), expr)
+        off = toggle_extent_mode_uri(on)
+        self.assertNotIn("extent_mode=1", off)
+        self.assertEqual(decodeUri(off).get("filter"), expr)
 
 
 class TestToolbarHelpers(unittest.TestCase):
