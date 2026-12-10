@@ -8,10 +8,18 @@ on:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.12"]
+        # Keep CI volume reasonable: full Python matrix on Ubuntu only.
+        exclude:
+          - os: windows-latest
+            python-version: "3.10"
+          - os: macos-latest
+            python-version: "3.10"
     steps:
       - uses: actions/checkout@v7
 
@@ -21,6 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Lint with flake8 (syntax and import errors only)
+        if: runner.os == 'Linux'
         run: |
           pip install flake8
           flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics \
@@ -57,3 +66,46 @@ jobs:
 
       - name: Run QUERY_TAG telemetry tests
         run: python test/test_query_tag_telemetry.py -v
+
+      - name: Run dependency / stub-plugin tests
+        run: python test/test_dependency_stub.py -v
+
+  qgis-docker:
+    name: QGIS Docker (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # LTR and latest stable tags from qgis/qgis on Docker Hub.
+        # Add a Qt6 / QGIS 4 tag here when a stable image is published.
+        image: ["qgis/qgis:ltr", "qgis/qgis:latest"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run QGIS-loaded tests in Docker
+        run: |
+          docker run --rm \
+            -v "$PWD:/plugin" \
+            -w /plugin \
+            -e QT_QPA_PLATFORM=offscreen \
+            "${{ matrix.image }}" \
+            bash -lc '
+              set -euo pipefail
+              echo "QGIS version:"
+              qgis --version || true
+              python3 - <<'"'"'PY'"'"'
+              import os, sys
+              # Prefer QGIS bundled Python path when present.
+              print("python:", sys.executable, sys.version)
+              try:
+                  from qgis.core import Qgis
+                  print("PyQGIS:", Qgis.QGIS_VERSION)
+              except Exception as exc:
+                  print("PyQGIS import failed:", exc)
+                  sys.exit(1)
+              PY
+              # Metadata / init validation does not need a live snowflake connector.
+              python3 test/test_init.py -v
+              python3 test/test_translations.py -v || true
+              python3 test/test_dependency_stub.py -v
+            '

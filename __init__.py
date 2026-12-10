@@ -92,33 +92,30 @@ def classFactory(iface):  # pylint: disable=invalid-name
     :type iface: QgsInterface
     """
     from .helpers.utils import (
-        check_install_snowflake_connector_package,
-        check_package_installed,
+        snowflake_connector_dependency_message,
+        snowflake_connector_dependency_status,
     )
 
-    missing = []
-
     try:
-        if not check_install_snowflake_connector_package():
-            missing.append("snowflake-connector-python")
+        dep_status, dep_detail = snowflake_connector_dependency_status()
     except Exception as exc:
-        missing.append(f"snowflake-connector-python ({exc})")
+        dep_status, dep_detail = "missing", str(exc)
 
-    if missing:
+    if dep_status != "ok":
         from qgis.core import QgsMessageLog, Qgis
 
-        msg = (
-            "Snowflake Connector: required dependencies could not be installed: "
-            + ", ".join(missing)
-            + ".\nInstall them manually with:\n"
-            "  python3 -m pip install snowflake-connector-python\n"
-            "Then restart QGIS."
-        )
+        msg = snowflake_connector_dependency_message(dep_status, dep_detail)
+        msg += "\nDependency diagnostics:\n" + _dependency_diagnostics()
         QgsMessageLog.logMessage(msg, "Snowflake Plugin", Qgis.MessageLevel.Critical)
         try:
+            short = (
+                "snowflake-connector-python is missing. "
+                if dep_status == "missing"
+                else "snowflake-connector-python is too old. "
+            )
             iface.messageBar().pushCritical(
                 "Snowflake Connector",
-                "Required dependencies missing. See Log Messages for details.",
+                short + "See Log Messages (Snowflake Plugin) for install steps.",
             )
         except Exception:  # nosec B110 - message bar is best-effort; never block plugin bootstrap if iface is unavailable
             pass

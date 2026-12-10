@@ -1464,10 +1464,14 @@ class TestStartupReliability(unittest.TestCase):
 
     def test_init_checks_missing_deps(self):
         content = (ROOT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("missing = []", content)
-        self.assertIn("check_package_installed", content)
+        self.assertIn("snowflake_connector_dependency_status", content)
+        self.assertIn("snowflake_connector_dependency_message", content)
+        self.assertIn("dep_status != \"ok\"", content)
         self.assertIn("QgsMessageLog.logMessage(", content)
         self.assertIn("return _StubPlugin()", content)
+        utils = (ROOT / "helpers" / "utils.py").read_text(encoding="utf-8")
+        self.assertIn("MIN_SNOWFLAKE_CONNECTOR_VERSION", utils)
+        self.assertIn("check_package_installed", utils)
 
     def test_init_catches_import_errors(self):
         """classFactory must catch load errors during plugin load and return stub.
@@ -1942,7 +1946,14 @@ class TestGitHubIssuesFixes(unittest.TestCase):
 
         init_content = (ROOT / "__init__.py").read_text(encoding="utf-8")
         self.assertIn("_StubPlugin", init_content)
-        self.assertIn("python3 -m pip install snowflake-connector-python", init_content)
+        # Install guidance lives in helpers.utils (message builder), not as an
+        # auto-install call. __init__ must never invoke pip/subprocess.
+        self.assertNotIn("subprocess", init_content)
+        self.assertNotIn("pip._internal", init_content)
+        self.assertIn("python -m pip install --upgrade", content)
+        self.assertIn("{pin}", content)
+        self.assertIn("cryptography pyopenssl", content)
+        self.assertIn("MIN_SNOWFLAKE_CONNECTOR_VERSION", content)
 
     def test_sql_branch_qgsfield_type_default_fixed(self):
         """SQL-query branch QgsField construction should use correct default."""

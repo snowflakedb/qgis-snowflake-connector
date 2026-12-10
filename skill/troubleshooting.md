@@ -6,10 +6,11 @@
 
 Previous versions attempted to auto-install missing Python dependencies (via `subprocess` or `pip._internal`) during plugin load on the UI thread. On macOS, the resolved `python3` inside the `.app` bundle was sometimes a launcher stub that re-executed QGIS itself, causing an infinite loop and a frozen UI. The log would show `Unable to load /-m`, `/pip`, `/install`, `/--upgrade`.
 
-Fixed by removing all auto-install logic from `check_install_package`. The plugin now only checks for dependencies and shows a clear message if they are missing. Install manually:
+Fixed by removing all auto-install logic from `check_install_package`. The plugin now only checks for dependencies (including a minimum `snowflake-connector-python` version of **4.7.2**) and shows a clear message if they are missing or too old. Install manually with QGIS’s own interpreter (on Windows, the OSGeo4W Shell):
 
 ```bash
-python3 -m pip install snowflake-connector-python
+python -m pip install --upgrade \
+  "snowflake-connector-python>=4.7.2" cryptography pyopenssl
 ```
 
 Then restart QGIS.
@@ -45,13 +46,14 @@ Then restart QGIS. If the mismatch persists, a copy in your per-user site-packag
 
 Outdated `cryptography` package. Fix, using QGIS's own interpreter (on Windows, the OSGeo4W Shell): `python -m pip install --upgrade cryptography pyopenssl` — always upgrade the pair together, never `cryptography` alone. Then restart QGIS. The plugin's `__init__.py` catches this and logs a diagnostic message.
 
-### "required dependencies could not be installed"
+### "snowflake-connector-python is missing" / "too old"
 
-`snowflake-connector-python` or `h3` failed to auto-install. Fix manually:
+The plugin no longer auto-installs dependencies. Install or upgrade with QGIS’s own interpreter:
 ```bash
-python3 -m pip install snowflake-connector-python h3
+python -m pip install --upgrade \
+  "snowflake-connector-python>=4.7.2" cryptography pyopenssl
 ```
-Then restart QGIS.
+Then restart QGIS. Full diagnostics (resolved versions and paths) are written to **Log Messages → Snowflake Plugin**.
 
 ## Data Issues
 

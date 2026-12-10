@@ -13,7 +13,13 @@ The plugin can be installed using the QGIS plugin manager.
 
 For a tagged release ZIP (built by CI, not GitHub’s auto source archive), open [Releases](https://github.com/snowflakedb/qgis-snowflake-connector/releases), download **qgis-snowflake-connector.zip**, then use **Plugins → Install from ZIP**.
 
+**Dependency:** QGIS’s Python environment needs `snowflake-connector-python` ≥ 4.7.2 (plus a matching `cryptography` / `pyOpenSSL` pair). If it is missing or too old, the plugin loads as a stub and writes install steps to **Log Messages → Snowflake Plugin**. See [skill/troubleshooting.md](skill/troubleshooting.md).
+
 > **Upgrading an existing installation:** after updating the plugin to a new version, fully restart QGIS. QGIS registers the Snowflake vector data provider once per session and cannot replace it while running, so a running session keeps using the previously loaded provider code until QGIS is restarted. The plugin logs a warning in the `Snowflake Plugin` message log when a restart is required to finish an upgrade.
+
+Longer install and feature notes for a future docs.qgis.org page:
+[doc/qgis-user-manual-snowflake.md](doc/qgis-user-manual-snowflake.md). Packager outreach brief:
+[doc/packager-proposal.md](doc/packager-proposal.md).
 
 ## Connect
 1. Install the plugin (see above).
@@ -73,6 +79,7 @@ Layer **Filter / Query Builder** expressions are stored in the URI as a `filter=
 - **Ask Snowflake (Cortex)…** — natural-language question to a read-only SELECT via `AI_COMPLETE` (needs Cortex text-model access; default `llama3.1-70b`). Review the SQL in the editor before loading as a layer.
 - **Map brief (Cortex)…** — four-section brief of the current map view via a multimodal Cortex model (default `claude-3-5-sonnet`). The canvas PNG is sent as binary `TO_FILE` input (no stage required). You can ask follow-ups on the same capture, insert into a print layout label, or append to project notes.
 - Model dropdowns in both dialogs are filled from `SHOW CORTEX BASE MODELS` for the connected role (with a static fallback if discovery fails).
+- Ask and Map brief are experimental. To hide them from the toolbar and menu, set plugin setting `show_cortex_tools=false` under the Snowflake / `SF_QGIS_PLUGIN` settings group (default remains visible).
 
 ## Query telemetry (QUERY_TAG)
 Every plugin SQL statement and Cortex `AI_COMPLETE` call sets a structured Snowflake session `QUERY_TAG` (JSON). Tags appear on rows in `QUERY_HISTORY` / `ACCOUNT_USAGE.QUERY_HISTORY` so you can attribute warehouse time by operation, layer, and model—without a custom audit table.

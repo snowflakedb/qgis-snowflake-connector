@@ -427,6 +427,7 @@ class TestToolbarHelpers(unittest.TestCase):
         self.assertIn("Toggle map-extent loading", plugin)
         self.assertIn("Ask Snowflake (Cortex)...", plugin)
         self.assertIn("Map brief (Cortex)...", plugin)
+        self.assertIn("show_cortex_tools_enabled", plugin)
         self.assertIn("on_map_brief", plugin)
         self.assertIn("on_reload_from_snowflake", plugin)
         self.assertIn("toolbar.deleteLater", plugin)

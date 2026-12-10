@@ -46,13 +46,19 @@ class TestRepositoryPrecheck(unittest.TestCase):
         self.assertIn("test/test_extent_mode_and_cortex.py", content)
         self.assertIn("test/test_plugin_improvements.py", content)
         self.assertIn("test/test_precheck_repo.py", content)
+        self.assertIn("test/test_dependency_stub.py", content)
         self.assertIn("Compile check", content)
+        self.assertIn("windows-latest", content)
+        self.assertIn("macos-latest", content)
+        self.assertIn("qgis/qgis", content)
 
     def test_support_documents_exist_in_doc_folder(self):
         expected = [
             ROOT / "doc" / "open-issues-analysis.md",
             ROOT / "doc" / "manual-qa-runbook.md",
             ROOT / "doc" / "issue-validation-matrix.md",
+            ROOT / "doc" / "qgis-user-manual-snowflake.md",
+            ROOT / "doc" / "packager-proposal.md",
         ]
         for path in expected:
             self.assertTrue(path.exists(), f"Missing support document: {path}")

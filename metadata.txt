@@ -178,7 +178,7 @@ changelog=1.1.1 - Cortex Ask/Map brief hardening (release candidate):
 # Tags are comma separated with spaces allowed
 tags=Snowflake, data provider
 
-homepage=https://docs.snowflake.com/en/sql-reference/functions-geospatial/
+homepage=https://github.com/snowflakedb/qgis-snowflake-connector#readme
 category=Analysis
 icon=icon.png
 # experimental flag

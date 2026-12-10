@@ -69,7 +69,11 @@ from .helpers.toolbar import (
     toggle_extent_mode_uri,
     uri_has_extent_mode,
 )
-from .helpers.utils import ensure_auth_master_password, get_connection_child_groups
+from .helpers.utils import (
+    ensure_auth_master_password,
+    get_connection_child_groups,
+    show_cortex_tools_enabled,
+)
 
 from qgis.gui import QgsGui
 
@@ -249,9 +253,26 @@ class QGISSnowflakeConnectorPlugin(object):
                 "Toggle map-extent loading — fetch only the visible map area "
                 "(recommended for large tables)",
             ),
-            ("Ask Snowflake (Cortex)...", "ask_cortex.svg", self.on_ask_snowflake, None),
-            ("Map brief (Cortex)...", "map_brief.svg", self.on_map_brief, None),
         ]
+        # Cortex Ask / Map brief are experimental. Default remains visible;
+        # set show_cortex_tools=false in plugin settings to hide for leaner UIs.
+        if show_cortex_tools_enabled():
+            action_specs.extend(
+                [
+                    (
+                        "Ask Snowflake (Cortex)...",
+                        "ask_cortex.svg",
+                        self.on_ask_snowflake,
+                        None,
+                    ),
+                    (
+                        "Map brief (Cortex)...",
+                        "map_brief.svg",
+                        self.on_map_brief,
+                        None,
+                    ),
+                ]
+            )
         for title, icon_name, slot, tooltip in action_specs:
             icon = QIcon(os.path.join(_TOOLBAR_ICONS_DIR, icon_name))
             action = QAction(icon, title, self.iface.mainWindow())
