@@ -3,7 +3,8 @@
 A style is identified by the table it belongs to (source database, schema,
 table, geometry column) plus a style name. Only QML is ever loaded back, and
 only after ``validate_qml``: the payload must be a plain QGIS layer style with
-no actions, form init code or embedded QML/HTML widgets.
+no actions, form init code, embedded QML/HTML widgets, map tips or virtual
+fields (expression fields).
 """
 
 from __future__ import annotations
@@ -94,6 +95,13 @@ def validate_qml(qml: str) -> str:
             raise ValueError(f"Styles with form init code (<{element.tag}>) are not allowed.")
         if tag == "editforminitusecode" and (element.text or "").strip().lower() in ("1", "true"):
             raise ValueError("Styles that run form init code are not allowed.")
+        # QGIS always writes an empty <mapTip enabled="1"/>; only content is risky.
+        if tag == "maptip" and (
+            (element.text or "").strip() or any(True for _ in element)
+        ):
+            raise ValueError("Styles with a map tip are not allowed.")
+        if tag == "expressionfields" and any(True for _ in element):
+            raise ValueError("Styles with virtual (expression) fields are not allowed.")
     return qml
 
 

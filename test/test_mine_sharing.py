@@ -140,10 +140,28 @@ class TestQmlValidation(unittest.TestCase):
             with self.assertRaises(ValueError, msg=qml):
                 style_store.validate_qml(qml)
 
+    def test_rejects_map_tips_and_virtual_fields(self):
+        cases = [
+            '<qgis><mapTip enabled="1">[% "n" %]</mapTip></qgis>',
+            "<qgis><mapTip>hello</mapTip></qgis>",
+            (
+                "<qgis><expressionfields>"
+                '<field name="v" expression="upper(&quot;n&quot;)"/>'
+                "</expressionfields></qgis>"
+            ),
+        ]
+        for qml in cases:
+            with self.assertRaises(ValueError, msg=qml):
+                style_store.validate_qml(qml)
+
     def test_empty_init_code_elements_are_allowed(self):
         style_store.validate_qml(
             "<qgis><editforminitcode></editforminitcode>"
             "<editforminituseCode>0</editforminituseCode></qgis>"
+        )
+        # QGIS always emits an empty enabled mapTip; that must stay allowed.
+        style_store.validate_qml(
+            '<qgis><mapTip enabled="1"></mapTip><expressionfields/></qgis>'
         )
 
     def test_style_name_rules(self):

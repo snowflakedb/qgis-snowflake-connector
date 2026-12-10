@@ -16,7 +16,7 @@ Code: `local_grid/sharing/`. Everything is inert unless **Mine grids** is on (`c
 ## Rules to keep
 
 - Styles: `listStyles` cannot be overridden from Python (the lists arrive empty in C++), so picking a style uses the plugin's **Load shared style...** dialog.
-- QML from the shared table is validated before it is applied (no actions, init code or embedded widgets).
+- QML from the shared table is validated before it is applied (no actions, init code, embedded widgets, map tips or virtual/expression fields).
 - Default-style autoload is opt-in per connection and skipped while a project loads (`ProjectLoadTracker`), because a saved project carries its own styles. Interactive adds in a saved project still get it.
 - Projects are sanitized on upload (`authcfg=` becomes `connection_name=`, secrets refuse the upload) and never overwritten silently.
 - **Share project template...** can upload the open project as last saved (the file on disk, unsaved edits are not included), the bundled template, or a `.qgz`/`.qgs`; the open project is never repointed.
