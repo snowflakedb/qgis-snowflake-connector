@@ -67,6 +67,7 @@ def _ensure_qgis_stub(testcase: unittest.TestCase) -> None:
     pyqt.QtCore = qtcore
     qtwidgets = types.ModuleType("qgis.PyQt.QtWidgets")
     qtwidgets.QMessageBox = type("QMessageBox", (), {})
+    qtwidgets.QWidget = type("QWidget", (), {})
     pyqt.QtWidgets = qtwidgets
     qgis.PyQt = pyqt
     sys.modules["qgis"] = qgis
