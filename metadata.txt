@@ -23,6 +23,9 @@ hasProcessingProvider=yes
 changelog=1.1.2 - Mine maps (local grid) batches 1–5 (feature-flagged):
  * Mine-grid CRS mapping (SRID 0 → engineering CRS), project CRS guard,
    Cartesian-aware Ask/Map brief.
+ * Missing snowflake-connector-python no longer leaves a dead plugin: an opt-in
+   "Install dependencies" button installs into a profile folder (never
+   automatic; see issue #114).
  * Snowflake Agent dock (verification-first DATA_AGENT_RUN), X/Y and lat/lon
    point layers, validated style vocabulary.
  * Large GPS/topo: time-window and equipment pushdown, server-side bins,
