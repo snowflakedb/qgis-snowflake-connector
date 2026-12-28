@@ -17,6 +17,7 @@ from qgis.core import QgsTask
 from qgis.PyQt.QtCore import pyqtSignal
 
 from ..helpers.mappings import SNOWFLAKE_METADATA_TYPE_CODE_DICT
+from ..local_grid.agent.layer_sql import wrap_row_cap
 from ..local_grid.agent.response_parser import (
     build_request_body,
     parse_agent_response,
@@ -164,7 +165,7 @@ class SFProbeColumnsTask(_SFAgentTaskBase):
             self._run_thread_id = threading.get_ident()
             cursor = SFConnectionManager.get_instance().execute_query(
                 connection_name=self.connection_name,
-                query=f"SELECT * FROM ({self.sql}) LIMIT 0",  # nosec B608 - sql is validated read-only by the dock before this task is created
+                query=wrap_row_cap(self.sql, 0),
                 context_information={"connection_name": self.connection_name},
                 op_tag=build_op_tag(
                     "agent_probe",

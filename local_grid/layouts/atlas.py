@@ -14,6 +14,7 @@ from qgis.core import (
     QgsLayoutItemScaleBar,
     QgsPrintLayout,
     QgsReadWriteContext,
+    QgsScaleBarSettings,
     QgsUnitTypes,
 )
 from qgis.PyQt.QtXml import QDomDocument
@@ -47,6 +48,15 @@ def load_template_layout(project, name: str = LAYOUT_NAME):
     if not ok:
         raise ValueError("Could not load the atlas layout template.")
     layout.setName(name)
+    # The template stores a fixed segment size of 0, which draws an empty bar.
+    # Fit the width instead, within the room left of the page edge.
+    scalebar = layout.itemById(SCALEBAR_ID)
+    if isinstance(scalebar, QgsLayoutItemScaleBar):
+        scalebar.setSegmentSizeMode(
+            QgsScaleBarSettings.SegmentSizeMode.SegmentSizeFitWidth
+        )
+        scalebar.setMinimumBarWidth(30)
+        scalebar.setMaximumBarWidth(60)
     return layout
 
 

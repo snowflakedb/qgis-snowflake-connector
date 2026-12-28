@@ -412,6 +412,13 @@ class TestWithQgis(unittest.TestCase):
         self.assertTrue(temporal.apply_temporal_field(layer, "TS"))
         self.assertTrue(layer.temporalProperties().isActive())
 
+    def test_cache_limits_default_size_cap_is_not_overflowed(self):
+        """The 2 GiB default must not wrap to a negative 32-bit int, which
+        ``select_cache_evictions`` would treat as "no size cap"."""
+        cache = self._mod("local_grid.large_data.window_cache")
+        max_bytes, _max_age = cache.cache_limits()
+        self.assertGreater(max_bytes, 0)
+
     def test_evict_deletes_aged_cache_file(self):
         import os
         import time

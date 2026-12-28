@@ -44,8 +44,10 @@ def cache_limits() -> typing.Tuple[int, float]:
     settings = get_qsettings()
     settings.beginGroup("Snowflake/window_cache")
     try:
+        # ``type=int`` is a 32-bit conversion and wraps the 2 GiB default to a
+        # negative number, so read it as a float.
         max_bytes = int(
-            settings.value("max_bytes", DEFAULT_CACHE_MAX_BYTES, type=int)
+            settings.value("max_bytes", DEFAULT_CACHE_MAX_BYTES, type=float)
             or DEFAULT_CACHE_MAX_BYTES
         )
         max_age = float(

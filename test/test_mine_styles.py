@@ -400,6 +400,21 @@ class TestWithQgis(unittest.TestCase):
         with self.assertRaises(ValueError):
             atlas.setup_atlas(layout, layer, "NOPE")
 
+    def test_atlas_scale_bar_has_a_width_and_fits_the_page(self):
+        """The template's fixed segment size is 0, which draws an empty bar."""
+        from qgis.core import QgsScaleBarSettings
+        from local_grid.layouts import atlas
+
+        project, layer = self._blast_project()
+        layout = atlas.ensure_atlas_layout(project, layer, "BLAST_ID")
+        scalebar = layout.itemById("scalebar")
+        self.assertEqual(
+            scalebar.segmentSizeMode(),
+            QgsScaleBarSettings.SegmentSizeMode.SegmentSizeFitWidth,
+        )
+        page_width = layout.pageCollection().page(0).pageSize().width()
+        self.assertLess(scalebar.pos().x() + scalebar.maximumBarWidth(), page_width)
+
     def test_imagery_label_lists_visible_imagery_layers(self):
         from qgis.core import QgsVectorLayer
         from local_grid.layouts import atlas
