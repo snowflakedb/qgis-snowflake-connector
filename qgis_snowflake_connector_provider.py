@@ -44,12 +44,14 @@ class QGISSnowflakeConnectorProvider(QgsProcessingProvider):
         self.addAlgorithm(QGISSnowflakeConnectorAlgorithm())
 
         from .processing.import_from_snowflake import ImportFromSnowflakeAlgorithm
+        from .processing.extract_by_location import ExtractByLocationAlgorithm
         from .processing.execute_sql import ExecuteSQLAlgorithm
         from .processing.spatial_join import SpatialJoinAlgorithm
         from .processing.buffer_table import BufferTableAlgorithm
         from .processing.h3_index import H3IndexAlgorithm
 
         self.addAlgorithm(ImportFromSnowflakeAlgorithm())
+        self.addAlgorithm(ExtractByLocationAlgorithm())
         self.addAlgorithm(ExecuteSQLAlgorithm())
         self.addAlgorithm(SpatialJoinAlgorithm())
         self.addAlgorithm(BufferTableAlgorithm())

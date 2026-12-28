@@ -180,3 +180,70 @@ def _apply_fixed_temporal_range(props, mgr, conn_name, schema, table, ts_field_n
         return
 
     props.setFixedTemporalRange(QgsDateTimeRange(q_min, q_max))
+
+
+def apply_temporal_field(layer, field_name, start=None, end=None):
+    """Enable the QGIS Temporal Controller on ``layer`` from ``field_name``.
+
+    Used for local window caches (GeoPackage), where no Snowflake round-trip
+    is needed to find the timestamp column. ``start`` / ``end`` are optional
+    ISO strings that set the layer's fixed temporal range. Returns True when
+    the layer was configured.
+    """
+    if layer is None or layer.fields().lookupField(field_name) < 0:
+        return False
+    props = layer.temporalProperties()
+    if not isinstance(props, QgsVectorLayerTemporalProperties):
+        return False
+    props.setMode(
+        QgsVectorLayerTemporalProperties.TemporalMode.ModeFeatureDateTimeInstantFromField
+    )
+    props.setStartField(field_name)
+    props.setIsActive(True)
+    q_start = QDateTime.fromString(start.replace(" ", "T"), Qt.DateFormat.ISODate) if start else None
+    q_end = QDateTime.fromString(end.replace(" ", "T"), Qt.DateFormat.ISODate) if end else None
+    if q_start is not None and q_end is not None and q_start.isValid() and q_end.isValid():
+        props.setFixedTemporalRange(QgsDateTimeRange(q_start, q_end))
+    return True
+
+
+def apply_raster_temporal_range(layer, start, end):
+    """Enable fixed temporal range on a raster layer (one capture date).
+
+    ``start`` / ``end`` are ISO date or datetime strings (``end`` exclusive).
+    Returns True when the layer was configured.
+    """
+    from qgis.core import QgsDateTimeRange, QgsRasterLayerTemporalProperties
+    from qgis.PyQt.QtCore import QDateTime, Qt
+
+    if layer is None or not hasattr(layer, "temporalProperties"):
+        return False
+    props = layer.temporalProperties()
+    if not isinstance(props, QgsRasterLayerTemporalProperties):
+        return False
+
+    def _parse(value):
+        if not value:
+            return None
+        text = str(value).replace(" ", "T")
+        if len(text) == 10:
+            text = text + "T00:00:00"
+        qdt = QDateTime.fromString(text, Qt.DateFormat.ISODate)
+        return qdt if qdt.isValid() else None
+
+    q_start = _parse(start)
+    q_end = _parse(end)
+    if q_start is None or q_end is None:
+        return False
+    mode = getattr(
+        QgsRasterLayerTemporalProperties.TemporalMode,
+        "FixedTemporalRange",
+        None,
+    )
+    if mode is None:
+        mode = QgsRasterLayerTemporalProperties.ModeFixedTemporalRange
+    props.setMode(mode)
+    props.setFixedTemporalRange(QgsDateTimeRange(q_start, q_end, True, False))
+    props.setIsActive(True)
+    return True
+

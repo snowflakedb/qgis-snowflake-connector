@@ -22,6 +22,7 @@ from ..helpers.utils import (
     set_connection_settings,
 )
 
+from ..local_grid import crs_resolver as local_grid_crs
 from ..managers.sf_connection_manager import SFConnectionManager
 from ..ui.sf_connection_string_dialog import Ui_QgsPgNewConnectionBase
 
@@ -58,6 +59,18 @@ class SFConnectionStringDialog(QDialog, Ui_QgsPgNewConnectionBase):
         )
         self._on_connection_type_changed(self.cbxConnectionType.currentText())
         self.deactivate_temp()
+        self._setup_mine_grids()
+
+    def _setup_mine_grids(self) -> None:
+        """Opt-in "Mine grids" section (enabled from Plugins > Snowflake)."""
+        from ..local_grid.mine_grids_widget import MineGridsWidget
+
+        self._mine_grids = MineGridsWidget(self)
+        self._mine_grids.load(local_grid_crs.get_mine_grids(self.connection_name))
+        self._mine_grids.setVisible(local_grid_crs.is_enabled())
+        self.verticalLayout_2.insertWidget(
+            self.verticalLayout_2.indexOf(self.buttonBox), self._mine_grids
+        )
 
     def _setup_key_pair_widgets(self) -> None:
         self._lblKeyFile = QLabel("Private Key File")
@@ -195,10 +208,13 @@ class SFConnectionStringDialog(QDialog, Ui_QgsPgNewConnectionBase):
                     conn_settings["config_id"] = self.mAuthSettings.configId()
 
             conn_settings["role"] = self.txtRole.text()
+            # Validate before anything is persisted so a bad CRS aborts the save.
+            mine_grids = self._mine_grids.grids()
             if self.cbxConnectionType.currentText() == "Key Pair":
                 conn_settings["private_key_file"] = self._txtKeyFile.text()
                 conn_settings["key_passphrase"] = self._txtKeyPassphrase.text()
             set_connection_settings(conn_settings)
+            local_grid_crs.set_mine_grids(self.txtName.text(), mine_grids)
             if self.connection_name != self.txtName.text():
                 if self.connection_name is not None and self.connection_name != "":
                     remove_connection(self.settings, self.connection_name)

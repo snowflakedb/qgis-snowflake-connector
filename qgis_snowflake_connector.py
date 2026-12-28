@@ -52,6 +52,7 @@ from qgis.core import (
     Qgis,
     QgsMessageLog,
     QgsApplication,
+    QgsProject,
     QgsProviderRegistry,
 )
 from qgis.PyQt.QtGui import QIcon
@@ -67,8 +68,13 @@ from .helpers.toolbar import (
     connection_context_from_layer,
     selected_snowflake_layers,
     toggle_extent_mode_uri,
+    uri_has_extent_mode,
 )
 from .helpers.utils import ensure_auth_master_password, get_connection_child_groups
+
+from .local_grid import crs_resolver as local_grid_crs
+from .local_grid.project_crs import handle_layers_added
+from .local_grid.sharing.load_tracker import ProjectLoadTracker
 
 from qgis.gui import QgsGui
 
@@ -94,6 +100,10 @@ class QGISSnowflakeConnectorPlugin(object):
         self.toolbar = None
         self.menu = None
         self.actions = []
+        self.agent_action = None
+        self.agent_dock = None
+        self._load_tracker = None
+        self.mine_map_actions = []
 
     def initProcessing(self):
         self.provider = QGISSnowflakeConnectorProvider()
@@ -219,6 +229,7 @@ class QGISSnowflakeConnectorPlugin(object):
 
         if self.iface is not None:
             self._init_toolbar()
+            self._init_local_grid()
 
         register_sf_functions()
         # Unlock the auth-DB master password on the GUI thread so later
@@ -239,19 +250,173 @@ class QGISSnowflakeConnectorPlugin(object):
         self.toolbar.setObjectName("SnowflakeConnectorToolbar")
 
         action_specs = [
-            ("Execute SQL...", "execute_sql.svg", self.on_execute_sql),
-            ("Reload from Snowflake", "reload.svg", self.on_reload_from_snowflake),
-            ("Toggle map-extent loading", "extent_mode.svg", self.on_toggle_extent_mode),
-            ("Ask Snowflake (Cortex)...", "ask_cortex.svg", self.on_ask_snowflake),
-            ("Map brief (Cortex)...", "map_brief.svg", self.on_map_brief),
+            ("Execute SQL...", "execute_sql.svg", self.on_execute_sql, None),
+            ("Reload from Snowflake", "reload.svg", self.on_reload_from_snowflake, None),
+            (
+                "Toggle map-extent loading",
+                "extent_mode.svg",
+                self.on_toggle_extent_mode,
+                "Toggle map-extent loading — fetch only the visible map area "
+                "(recommended for large tables)",
+            ),
+            ("Ask Snowflake (Cortex)...", "ask_cortex.svg", self.on_ask_snowflake, None),
+            ("Map brief (Cortex)...", "map_brief.svg", self.on_map_brief, None),
         ]
-        for title, icon_name, slot in action_specs:
+        for title, icon_name, slot, tooltip in action_specs:
             icon = QIcon(os.path.join(_TOOLBAR_ICONS_DIR, icon_name))
             action = QAction(icon, title, self.iface.mainWindow())
+            if tooltip:
+                action.setToolTip(tooltip)
+                action.setStatusTip(tooltip)
             action.triggered.connect(slot)
             self.toolbar.addAction(action)
             self.menu.addAction(action)
             self.actions.append(action)
+
+    def _init_local_grid(self):
+        """Opt-in mine-grid (local Cartesian CRS) feature: menu flag + project CRS guard."""
+        grid_action = QAction(
+            "Enable mine grids (local grid)", self.iface.mainWindow()
+        )
+        grid_action.setCheckable(True)
+        grid_action.setChecked(local_grid_crs.is_enabled())
+        grid_action.setToolTip(
+            "Show the Mine grids section in the connection dialog "
+            "(maps a GEOMETRY SRID such as 0 to a local Cartesian CRS)."
+        )
+        grid_action.toggled.connect(self._on_mine_grids_toggled)
+        self.menu.addSeparator()
+        self.menu.addAction(grid_action)
+
+        # Agent dock: only offered while mine grids are enabled.
+        self.agent_action = QAction(
+            QIcon(os.path.join(_TOOLBAR_ICONS_DIR, "agent.svg")),
+            "Snowflake Agent...",
+            self.iface.mainWindow(),
+        )
+        self.agent_action.setToolTip(
+            "Ask a Snowflake Cortex Agent and add its verified SQL results to the map"
+        )
+        self.agent_action.setVisible(local_grid_crs.is_enabled())
+        self.agent_action.triggered.connect(self.on_toggle_agent_dock)
+        self.toolbar.addAction(self.agent_action)
+        self.menu.addAction(self.agent_action)
+        self.actions.append(self.agent_action)
+
+        # Mine-map presentation (styles, atlas PDFs, templates): menu only.
+        for title, tooltip, handler_name in (
+            (
+                "Apply mine-map style...",
+                "Apply a bundled over/under-drill, roads, equipment or topo style",
+                "apply_mine_map_style",
+            ),
+            (
+                "Export blast atlas PDF...",
+                "Export one PDF per blast id from the Drill and Blast atlas layout",
+                "export_blast_atlas",
+            ),
+            (
+                "New mine map from template...",
+                "Start a new Drill and Blast project from the bundled template",
+                "new_mine_map_from_template",
+            ),
+            (
+                "Sharing setup (shared styles and projects)...",
+                "Choose where shared styles and projects live in Snowflake",
+                "open_sharing_setup",
+            ),
+            (
+                "Share project template...",
+                "Upload the Drill and Blast template or a .qgz file to Snowflake",
+                "share_project_template",
+            ),
+        ):
+            action = QAction(title, self.iface.mainWindow())
+            action.setToolTip(tooltip)
+            action.setVisible(local_grid_crs.is_enabled())
+            action.triggered.connect(
+                lambda _checked=False, name=handler_name: self._run_mine_map_action(
+                    name
+                )
+            )
+            self.menu.addAction(action)
+            self.actions.append(action)
+            self.mine_map_actions.append(action)
+
+        try:
+            from .local_grid.imagery.path_resolver import register_path_handlers
+
+            register_path_handlers()
+        except Exception as e:  # nosec B110 - imagery path hooks are optional at init
+            QgsMessageLog.logMessage(
+                f"Imagery path handlers not registered: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+
+        self._set_project_storage(local_grid_crs.is_enabled())
+        self._load_tracker = ProjectLoadTracker(QgsProject.instance())
+        QgsProject.instance().layersAdded.connect(self._on_layers_added)
+
+    def _set_project_storage(self, enabled: bool) -> None:
+        """Project > Open From / Save To > Snowflake exists only with mine grids on."""
+        try:
+            from .local_grid.sharing import project_storage
+
+            if enabled:
+                project_storage.register()
+            else:
+                project_storage.unregister()
+        except Exception as e:  # nosec B110 - sharing is optional at init
+            QgsMessageLog.logMessage(
+                f"Snowflake project storage not updated: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+
+    def _on_mine_grids_toggled(self, enabled: bool) -> None:
+        local_grid_crs.set_enabled(enabled)
+        self._set_project_storage(enabled)
+        self.agent_action.setVisible(enabled)
+        for action in self.mine_map_actions:
+            action.setVisible(enabled)
+        if not enabled and self.agent_dock is not None:
+            self.agent_dock.hide()
+
+    def _run_mine_map_action(self, handler_name: str) -> None:
+        from .local_grid import mine_maps_ui
+
+        getattr(mine_maps_ui, handler_name)(self.iface)
+
+    def on_toggle_agent_dock(self):
+        from qgis.PyQt.QtCore import Qt
+
+        if self.agent_dock is None:
+            from .local_grid.agent.dock import SFAgentDock
+
+            self.agent_dock = SFAgentDock(self.iface.mainWindow())
+            self.iface.addDockWidget(
+                Qt.DockWidgetArea.RightDockWidgetArea, self.agent_dock
+            )
+            self.agent_dock.show()
+            return
+        self.agent_dock.setVisible(not self.agent_dock.isVisible())
+
+    def _on_layers_added(self, layers):
+        try:
+            handle_layers_added(
+                layers, QgsProject.instance(), self.iface.messageBar()
+            )
+        except Exception as e:  # never let the CRS guard break layer loading
+            QgsMessageLog.logMessage(
+                f"Mine-grid project CRS check failed: {e}",
+                "Snowflake Plugin",
+                Qgis.MessageLevel.Warning,
+            )
+        if local_grid_crs.is_enabled():
+            from .local_grid.sharing.ui import apply_default_styles
+
+            apply_default_styles(layers, self._load_tracker.loading)
 
     def _selected_layers(self):
         if self.iface is None:
@@ -312,13 +477,40 @@ class QGISSnowflakeConnectorPlugin(object):
                 "Select one or more Snowflake layers in the layer tree.",
             )
             return
+        enabled_names = []
+        disabled_names = []
         for layer in layers:
             provider = layer.dataProvider()
             if provider is None:
                 continue
-            new_uri = toggle_extent_mode_uri(provider.dataSourceUri())
+            # Preserve subset filter via dataSourceUri() filter= token (#138).
+            old_uri = provider.dataSourceUri()
+            was_on = uri_has_extent_mode(old_uri)
+            new_uri = toggle_extent_mode_uri(old_uri)
             layer.setDataSource(new_uri, layer.name(), "snowflakedb")
             layer.triggerRepaint()
+            if was_on:
+                disabled_names.append(layer.name())
+            else:
+                enabled_names.append(layer.name())
+        if self.iface is not None:
+            bar = self.iface.messageBar()
+            if enabled_names:
+                bar.pushMessage(
+                    "Map-extent loading on",
+                    "Fetching only the visible map area for: "
+                    + ", ".join(enabled_names),
+                    level=Qgis.MessageLevel.Info,
+                    duration=6,
+                )
+            if disabled_names:
+                bar.pushMessage(
+                    "Map-extent loading off",
+                    "Restored standard loading for: "
+                    + ", ".join(disabled_names),
+                    level=Qgis.MessageLevel.Info,
+                    duration=6,
+                )
 
     def on_ask_snowflake(self):
         try:
@@ -370,6 +562,7 @@ class QGISSnowflakeConnectorPlugin(object):
         dialog.exec()
 
     def unload(self):
+        self._set_project_storage(False)
         if self.provider:
             QgsApplication.processingRegistry().removeProvider(self.provider)
 
@@ -384,11 +577,24 @@ class QGISSnowflakeConnectorPlugin(object):
             self.iface.deregisterLocatorFilter(self.locator_filter)
 
         if self.iface is not None:
+            try:
+                QgsProject.instance().layersAdded.disconnect(self._on_layers_added)
+            except (TypeError, RuntimeError):  # not connected
+                pass
+            if self._load_tracker is not None:
+                self._load_tracker.disconnect()
+                self._load_tracker = None
+            if self.agent_dock is not None:
+                self.agent_dock.cancel_tasks()
+                self.iface.removeDockWidget(self.agent_dock)
+                self.agent_dock.deleteLater()
+                self.agent_dock = None
             for action in self.actions:
                 self.iface.removePluginMenu("Snowflake", action)
                 if self.toolbar is not None:
                     self.toolbar.removeAction(action)
             self.actions = []
+            self.mine_map_actions = []
             if self.menu is not None:
                 self.iface.pluginMenu().removeAction(self.menu.menuAction())
                 self.menu = None

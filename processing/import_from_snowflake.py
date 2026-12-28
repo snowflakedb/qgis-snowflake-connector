@@ -14,8 +14,8 @@ from qgis.core import (
     QgsField,
     QgsFeature,
     QgsGeometry,
+    QgsGeometryCollection,
     QgsWkbTypes,
-    QgsCoordinateReferenceSystem,
 )
 from qgis.PyQt.QtCore import QCoreApplication, QDate, QDateTime, QMetaType, QTime
 from qgis.PyQt.QtGui import QIcon
@@ -57,7 +57,19 @@ def _pick_wkb_type(geo_types):
         return QgsWkbTypes.Type.MultiLineString
     if categories == {"polygon"}:
         return QgsWkbTypes.Type.MultiPolygon
+    # Memory sinks reject Unknown, and a GeometryCollection sink rejects plain
+    # Point/Polygon features, so the write loop wraps each geometry in a
+    # one-part collection (see _wrap_in_collection).
     return QgsWkbTypes.Type.GeometryCollection
+
+
+def _wrap_in_collection(geom):
+    """Wrap a geometry in a one-part GeometryCollection (no-op if already one)."""
+    if geom.isNull() or QgsWkbTypes.flatType(geom.wkbType()) == QgsWkbTypes.Type.GeometryCollection:
+        return geom
+    collection = QgsGeometryCollection()
+    collection.addGeometry(geom.constGet().clone())
+    return QgsGeometry(collection)
 
 
 class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
@@ -123,6 +135,14 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             self.OUTPUT, self.tr("Output layer"),
         ))
 
+    def _extra_where(self, parameters, context, feedback, geo_column_type, srid):
+        """Optional spatial (or other) WHERE fragment AND-combined with the user WHERE.
+
+        Subclasses override this. The returned string must be a single boolean
+        SQL predicate with no leading WHERE. Default is no extra filter.
+        """
+        return ""
+
     def processAlgorithm(self, parameters, context, feedback):
         from ..helpers.data_base import (
             get_geo_column_type,
@@ -136,6 +156,7 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             predicate_has_statement_breakers,
         )
         from ..helpers.mappings import create_qgs_field
+        from ..local_grid.crs_resolver import resolve_srid_crs
         from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
         connection_name = self.parameterAsString(parameters, self.CONNECTION, context)
@@ -160,10 +181,12 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
         geo_column_type = get_geo_column_type(geo_col, ctx_info) or "GEOGRAPHY"
 
         if geo_column_type == "GEOMETRY":
+            # SRID 0 is a valid "local Cartesian grid" value; do not turn it
+            # into 4326. Unknown (empty table / lookup error) is also local.
             try:
-                srid = get_srid_from_table_geo_column(geo_col, table, ctx_info) or 4326
+                srid = get_srid_from_table_geo_column(geo_col, table, ctx_info) or 0
             except Exception:
-                srid = 4326
+                srid = 0
         else:
             srid = 4326
 
@@ -175,6 +198,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(
             f"Detected geo column type={geo_column_type}, srid={srid}, "
             f"geometry types={geo_types or 'unknown'}"
+        )
+
+        extra_where = self._extra_where(
+            parameters, context, feedback, geo_column_type, srid
         )
 
         fq_table = f"{quote_identifier(schema)}.{quote_identifier(table)}"
@@ -216,11 +243,17 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             fields.append(create_qgs_field(col_name, qt_type))
             col_names.append(col_name)
 
-        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
+        crs = resolve_srid_crs(connection_name, srid)
         (sink, dest_id) = self.parameterAsSink(
             parameters, self.OUTPUT, context,
             fields, wkb_type, crs,
         )
+        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+            # QGIS leaves GeometryCollection memory layers without a layer CRS
+            # (only the provider has it), so set it explicitly.
+            out_layer = context.getMapLayer(dest_id)
+            if out_layer is not None:
+                out_layer.setCrs(crs)
 
         select_cols = ", ".join(quote_identifier(c) for c in col_names)
         geo_select = f"ST_ASWKB({quote_identifier(geo_col)}) AS _wkb"
@@ -228,6 +261,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             sql = f"SELECT {select_cols}, {geo_select} FROM {fq_table}"  # nosec B608 - select_cols and fq_table built from quote_identifier; geo_select uses quote_identifier
         else:
             sql = f"SELECT {geo_select} FROM {fq_table}"  # nosec B608 - fq_table and geo_select built from quote_identifier
+
+        conditions = []
+        if extra_where:
+            conditions.append(f"({extra_where})")
         if where:
             if predicate_has_statement_breakers(where):
                 raise QgsProcessingException(
@@ -235,7 +272,9 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
                     "(comments, statement terminators, or set operators such "
                     "as UNION). Please provide a single boolean predicate."
                 )
-            sql += f" WHERE {where}"
+            conditions.append(f"({where})")
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         if limit > 0:
             sql += f" LIMIT {limit}"
 
@@ -249,6 +288,8 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             row_cursor.close()
 
         total = len(rows)
+        written = 0
+        skipped = 0
         for i, row in enumerate(rows):
             if feedback.isCanceled():
                 break
@@ -279,10 +320,28 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
             if wkb is not None:
                 geom = QgsGeometry()
                 geom.fromWkb(bytes(wkb) if not isinstance(wkb, bytes) else wkb)
+                if wkb_type == QgsWkbTypes.Type.GeometryCollection:
+                    geom = _wrap_in_collection(geom)
                 feat.setGeometry(geom)
 
-            sink.addFeature(feat)
+            if sink.addFeature(feat):
+                written += 1
+            else:
+                skipped += 1
+                if skipped <= 5:
+                    feedback.reportError(
+                        f"Could not write feature at row {i + 1} to the output layer"
+                    )
             feedback.setProgress(int((i + 1) / total * 100) if total else 100)
 
-        feedback.pushInfo(f"Imported {total} features from {fq_table}")
+        if skipped > 5:
+            feedback.reportError(f"{skipped} features in total could not be written")
+        if written == 0 and total > 0:
+            raise QgsProcessingException(
+                f"None of the {total} fetched features could be written to the output layer"
+            )
+        if skipped:
+            feedback.pushInfo(f"Imported {written} of {total} features from {fq_table}")
+        else:
+            feedback.pushInfo(f"Imported {total} features from {fq_table}")
         return {self.OUTPUT: dest_id}

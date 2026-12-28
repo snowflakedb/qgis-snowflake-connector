@@ -10,6 +10,7 @@ from qgis.PyQt.QtCore import pyqtSignal
 
 from ..helpers.cortex import build_schema_context, build_sql_prompt
 from ..helpers.sql import quote_literal
+from ..local_grid.crs_resolver import format_grid_hint, get_mine_grids
 from ..managers.sf_connection_manager import SFConnectionManager, build_op_tag
 
 
@@ -96,7 +97,13 @@ class SFCortexCompleteTask(QgsTask):
                     )
                     return False
                 prompt = build_sql_prompt(
-                    self.question, schema_context, self.database, self.schema
+                    self.question,
+                    schema_context,
+                    self.database,
+                    self.schema,
+                    grid_hint=format_grid_hint(
+                        get_mine_grids(self.connection_name)
+                    ),
                 )
                 self.prompt = prompt
 

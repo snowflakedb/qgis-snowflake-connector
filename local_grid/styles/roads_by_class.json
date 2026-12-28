@@ -1,0 +1,8 @@
+{
+  "id": "roads_by_class",
+  "title": "Roads by class",
+  "kind": "categorized",
+  "geometry": ["line"],
+  "field": "CLASS",
+  "description": "Categorized lines (HAUL, RAMP, ACCESS, SERVICE); use STATUS or another field by naming it explicitly."
+}

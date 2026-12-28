@@ -299,8 +299,14 @@ def build_sql_prompt(
     schema_context: str,
     database: str,
     schema: str,
+    grid_hint: str = "",
 ) -> str:
-    """Prompt for generating a single read-only Snowflake SELECT."""
+    """Prompt for generating a single read-only Snowflake SELECT.
+
+    ``grid_hint`` (see ``local_grid.crs_resolver.format_grid_hint``) tells the
+    model that GEOMETRY columns hold local Cartesian mine-grid coordinates.
+    """
+    grid_block = f"\n{grid_hint}\n" if grid_hint else ""
     return (
         "You are a Snowflake SQL assistant for QGIS.\n"
         "Write exactly one read-only SELECT statement that answers the question.\n"
@@ -313,6 +319,7 @@ def build_sql_prompt(
         "- Do not use INSERT, UPDATE, DELETE, MERGE, CREATE, DROP, ALTER, "
         "COPY, PUT, GET, CALL, or EXECUTE.\n"
         "- Prefer LIMIT 50000 when the result may be large.\n"
+        f"{grid_block}"
         f"\nDatabase: {database}\nSchema: {schema}\n"
         f"Tables:\n{schema_context}\n"
         f"\nQuestion: {question}\n"
@@ -439,12 +446,13 @@ def build_map_context(
     layer_blocks: Sequence[str],
     max_chars: int = 6000,
     warnings: Optional[Sequence[str]] = None,
+    extent_crs_label: str = "EPSG:4326",
 ) -> str:
     """Build map context, dropping whole lower layers when over budget."""
     header = [
         f"CRS: {crs_authid}",
         f"Scale: 1:{int(scale)}" if scale else "Scale: unknown",
-        f"Extent (EPSG:4326 WKT): {extent_wkt}",
+        f"Extent ({extent_crs_label} WKT): {extent_wkt}",
     ]
     if warnings:
         header.append("Automatic checks:")

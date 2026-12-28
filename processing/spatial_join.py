@@ -14,14 +14,9 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
-_IMAGES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "images")
+from ..helpers.spatial_predicate import PREDICATES
 
-PREDICATES = [
-    "ST_INTERSECTS",
-    "ST_CONTAINS",
-    "ST_WITHIN",
-    "ST_DWITHIN",
-]
+_IMAGES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "images")
 
 
 class SpatialJoinAlgorithm(QgsProcessingAlgorithm):

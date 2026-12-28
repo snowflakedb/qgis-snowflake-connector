@@ -17,6 +17,7 @@ from qgis.PyQt.QtCore import pyqtSignal
 class SFConvertSQLQueryToLayerTask(QgsTask):
     on_handle_error = pyqtSignal(str, str)
     on_success = pyqtSignal()
+    on_layers_added = pyqtSignal(list)
 
     def __init__(
         self,
@@ -24,6 +25,7 @@ class SFConvertSQLQueryToLayerTask(QgsTask):
         layer_name: str,
         context_information: typing.Dict[str, typing.Union[str, None]] = None,
         zoom_on_success: bool = True,
+        group_name: str = "",
     ):
         try:
             self.context_information = context_information
@@ -45,6 +47,7 @@ class SFConvertSQLQueryToLayerTask(QgsTask):
             self.query = query
             self.layer_name = layer_name
             self.zoom_on_success = zoom_on_success
+            self.group_name = group_name
             ensure_auth_master_password()
             self._uri_token = connection_uri_token(self.connection_name)
             self._run_thread_id: typing.Optional[int] = None
@@ -173,7 +176,15 @@ class SFConvertSQLQueryToLayerTask(QgsTask):
                         f"The layer '{layer_name}' is not valid.",
                     )
                     return
-                QgsProject.instance().addMapLayer(layer)
+                if self.group_name:
+                    root = QgsProject.instance().layerTreeRoot()
+                    group = root.findGroup(self.group_name) or root.addGroup(
+                        self.group_name
+                    )
+                    QgsProject.instance().addMapLayer(layer, False)
+                    group.addLayer(layer)
+                else:
+                    QgsProject.instance().addMapLayer(layer)
                 self._added_layers.append(layer)
             if not self._added_layers:
                 self._push_message(
@@ -197,6 +208,7 @@ class SFConvertSQLQueryToLayerTask(QgsTask):
             elif self.zoom_on_success:
                 zoom_canvas_to_layers(self._added_layers)
             self.setProgress(100)
+            self.on_layers_added.emit(list(self._added_layers))
             self.on_success.emit()
             return
 
