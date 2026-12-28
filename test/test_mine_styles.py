@@ -415,6 +415,21 @@ class TestWithQgis(unittest.TestCase):
         page_width = layout.pageCollection().page(0).pageSize().width()
         self.assertLess(scalebar.pos().x() + scalebar.maximumBarWidth(), page_width)
 
+    def test_atlas_footer_labels_sit_below_the_scale_bar(self):
+        """Legend content must not cover Imagery / Printed in the right column."""
+        from local_grid.layouts import atlas
+
+        project, layer = self._blast_project()
+        layout = atlas.ensure_atlas_layout(project, layer, "BLAST_ID")
+        scalebar = layout.itemById("scalebar")
+        imagery = layout.itemById("imagery_date")
+        printed = layout.itemById("printed")
+        page_height = layout.pageCollection().page(0).pageSize().height()
+        self.assertGreater(imagery.pos().y(), scalebar.pos().y())
+        self.assertGreater(printed.pos().y(), scalebar.pos().y())
+        self.assertLessEqual(imagery.pos().y() + imagery.rect().height(), page_height)
+        self.assertLessEqual(printed.pos().y() + printed.rect().height(), page_height)
+
     def test_imagery_label_lists_visible_imagery_layers(self):
         from qgis.core import QgsVectorLayer
         from local_grid.layouts import atlas

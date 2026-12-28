@@ -8,7 +8,7 @@ from ..helpers.data_base import (
 )
 from ..helpers.map_zoom import zoom_canvas_to_layers
 from ..local_grid.large_data.topo_style import apply_topo_settings
-from ..local_grid.large_data.window import encode_window
+from ..local_grid.large_data.window import encode_window, live_window_notice
 from ..sf_temporal_support import apply_temporal_field
 from ..managers.sf_connection_manager import SFConnectionManager
 from ..helpers.utils import connection_uri_token, ensure_auth_master_password
@@ -222,8 +222,12 @@ class SFConvertColumnToLayerTask(QgsTask):
                     "Empty result",
                     f"No loadable layers were produced for {self.schema}.{self.table}.",
                 )
-            elif self.zoom_on_success:
-                zoom_canvas_to_layers(added)
+            else:
+                notice = live_window_notice(self.window)
+                if notice:
+                    self._push_message("Live window row limit", notice)
+                if self.zoom_on_success:
+                    zoom_canvas_to_layers(added)
             self.setProgress(100)
             self.on_handle_finished.emit(self.path)
             return

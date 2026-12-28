@@ -49,6 +49,20 @@ class TestWindowValidation(unittest.TestCase):
         self.assertIn("at most 12 hours", error)
         self.assertIn("bins", error)
 
+    def test_just_over_cap_shows_distinguishable_requested_hours(self):
+        """12h+1s must not round to the same digits as the 12-hour cap."""
+        over = dict(
+            GPS,
+            start="2026-01-05 00:00:00",
+            end="2026-01-05 12:00:01",
+        )
+        error = win.validate_window(over)
+        self.assertIn("at most 12 hours", error)
+        self.assertNotIn("12.00 hours", error)
+        # .1f rounded 12h+1s to "12.0"; use enough decimals to show it is over.
+        self.assertNotIn("requested 12.0)", error)
+        self.assertRegex(error, r"requested 12\.00\d+")
+
     def test_missing_bounds_are_refused(self):
         for broken in (
             {"kind": "gps", "time_column": "TS"},
@@ -83,6 +97,27 @@ class TestWindowValidation(unittest.TestCase):
         week = dict(GPS, start="2026-01-01 00:00:00", end="2026-01-08 00:00:00")
         self.assertIsNotNone(win.validate_window(week))
         self.assertIsNone(win.validate_window(week, max_hours=None))
+
+
+class TestLiveWindowNotice(unittest.TestCase):
+    def test_gps_window_warns_about_the_row_cap(self):
+        from helpers.limits import DEFAULT_ROW_LIMIT
+
+        notice = win.live_window_notice(GPS)
+        self.assertIsNotNone(notice)
+        self.assertIn(f"{DEFAULT_ROW_LIMIT:,}", notice)
+        self.assertIn("cache", notice.lower())
+
+    def test_topo_and_empty_windows_have_no_notice(self):
+        topo = {
+            "kind": "topo",
+            "time_column": "SURVEY",
+            "start": "2026-01-05",
+            "end": "2026-01-05",
+        }
+        self.assertIsNone(win.live_window_notice(topo))
+        self.assertIsNone(win.live_window_notice({}))
+        self.assertIsNone(win.live_window_notice(None))
 
 
 class TestWindowSql(unittest.TestCase):
@@ -254,6 +289,11 @@ class TestLargeDataWiring(unittest.TestCase):
         dialog = _read("dialogs/sf_window_dialog.py")
         self.assertIn("PLAIN_LOAD_CONFIRMATION", dialog)
         self.assertIn("refresh_cache", dialog)
+
+    def test_convert_task_warns_about_live_window_row_cap(self):
+        src = _read("tasks/sf_convert_column_to_layer_task.py")
+        self.assertIn("live_window_notice", src)
+        self.assertIn("live_window_notice(self.window)", src)
 
 
 

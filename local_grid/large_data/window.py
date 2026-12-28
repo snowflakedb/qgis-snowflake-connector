@@ -25,8 +25,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
 try:
+    from ...helpers.limits import DEFAULT_ROW_LIMIT
     from ...helpers.sql import quote_literal
 except ImportError:  # pragma: no cover - tests import ``local_grid`` top-level
+    from helpers.limits import DEFAULT_ROW_LIMIT
     from helpers.sql import quote_literal
 
 KIND_GPS = "gps"
@@ -153,7 +155,7 @@ def validate_window(
         if max_hours is not None and hours > max_hours:
             return (
                 f"A raw GPS window may span at most {max_hours:g} hours "
-                f"(requested {hours:.1f}). Use server-side bins for longer spans."
+                f"(requested {hours:.4f}). Use server-side bins for longer spans."
             )
 
     equipment = window.get("equipment") or []
@@ -168,6 +170,21 @@ def validate_window(
         if len(equipment) > MAX_EQUIPMENT_IDS:
             return f"At most {MAX_EQUIPMENT_IDS} equipment ids are supported."
     return None
+
+
+def live_window_notice(window: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Warn that a live GPS window layer is capped at ``DEFAULT_ROW_LIMIT`` rows.
+
+    Returns ``None`` for topo, empty, or missing windows. The convert task cannot
+    cheaply know the real row count, so every GPS live window gets this notice.
+    """
+    if not isinstance(window, dict) or window.get("kind") != KIND_GPS:
+        return None
+    return (
+        f"The live view shows at most {DEFAULT_ROW_LIMIT:,} rows, so longer or "
+        "denser GPS windows may be incomplete. For an exact result, load the "
+        "window with the local cache option."
+    )
 
 
 def sanitize_topo_settings(raw: Dict[str, Any]) -> Dict[str, Any]:

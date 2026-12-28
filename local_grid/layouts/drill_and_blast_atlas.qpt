@@ -82,7 +82,7 @@
   </LayoutItem>
   <GuideCollection visible="1"/>
  </PageCollection>
- <LayoutItem groupUuid="" excludeFromExports="0" positionLock="false" background="false" type="65641" frameJoinStyle="miter" position="215,168,mm" positionOnPage="215,168,mm" htmlState="0" marginX="0" templateUuid="{4c464021-fa55-43bb-8592-705ef4efcd3a}" marginY="0" valign="32" blendMode="0" uuid="{4c464021-fa55-43bb-8592-705ef4efcd3a}" outlineWidthM="0.3,mm" opacity="1" halign="1" id="printed" frame="false" size="75,6,mm" itemRotation="0" referencePoint="0" labelText="Printed [% format_date(now(), 'yyyy-MM-dd') %]" zValue="7" visibility="1">
+ <LayoutItem groupUuid="" excludeFromExports="0" positionLock="false" background="false" type="65641" frameJoinStyle="miter" position="215,202,mm" positionOnPage="215,202,mm" htmlState="0" marginX="0" templateUuid="{4c464021-fa55-43bb-8592-705ef4efcd3a}" marginY="0" valign="32" blendMode="0" uuid="{4c464021-fa55-43bb-8592-705ef4efcd3a}" outlineWidthM="0.3,mm" opacity="1" halign="1" id="printed" frame="false" size="75,6,mm" itemRotation="0" referencePoint="0" labelText="Printed [% format_date(now(), 'yyyy-MM-dd') %]" zValue="7" visibility="1">
   <FrameColor blue="0" alpha="255" red="0" green="0"/>
   <BackgroundColor blue="255" alpha="255" red="255" green="255"/>
   <LayoutObject>
@@ -144,7 +144,7 @@
    </dd_properties>
   </text-style>
  </LayoutItem>
- <LayoutItem groupUuid="" excludeFromExports="0" positionLock="false" background="false" type="65641" frameJoinStyle="miter" position="215,160,mm" positionOnPage="215,160,mm" htmlState="0" marginX="0" templateUuid="{af990bd0-0222-487e-ae38-eea57cd2e1d6}" marginY="0" valign="32" blendMode="0" uuid="{af990bd0-0222-487e-ae38-eea57cd2e1d6}" outlineWidthM="0.3,mm" opacity="1" halign="1" id="imagery_date" frame="false" size="75,8,mm" itemRotation="0" referencePoint="0" labelText="Imagery: none" zValue="6" visibility="1">
+ <LayoutItem groupUuid="" excludeFromExports="0" positionLock="false" background="false" type="65641" frameJoinStyle="miter" position="215,194,mm" positionOnPage="215,194,mm" htmlState="0" marginX="0" templateUuid="{af990bd0-0222-487e-ae38-eea57cd2e1d6}" marginY="0" valign="32" blendMode="0" uuid="{af990bd0-0222-487e-ae38-eea57cd2e1d6}" outlineWidthM="0.3,mm" opacity="1" halign="1" id="imagery_date" frame="false" size="75,8,mm" itemRotation="0" referencePoint="0" labelText="Imagery: none" zValue="6" visibility="1">
   <FrameColor blue="0" alpha="255" red="0" green="0"/>
   <BackgroundColor blue="255" alpha="255" red="255" green="255"/>
   <LayoutObject>
