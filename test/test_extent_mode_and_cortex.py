@@ -167,6 +167,17 @@ class TestExtentModeIterator(unittest.TestCase):
         )
 
 
+class TestSubsetAttributeConverters(unittest.TestCase):
+    """Converters are keyed by field index, not by position in the subset."""
+
+    def test_subset_branch_uses_field_index_for_converter(self):
+        iterator = _read("providers/sf_feature_iterator.py")
+        # A subset such as [ELEVATION] must not run the DATE converter of
+        # field 0 on the integer ELEVATION value (QDate(int) raised).
+        self.assertIn("self._attributes_converters[attr_idx](raw)", iterator)
+        self.assertNotIn("self._attributes_converters[idx](raw)", iterator)
+
+
 class TestExtentModeBrowserAction(unittest.TestCase):
     """Browser context menu entry for map-extent loading."""
 

@@ -301,9 +301,9 @@ def _handle_tool_result(
         if card is None:
             card = QueryCard(tool_name=name)
             response.cards.append(card)
+        _fill_card(card, block)
         if not card.sql and use_id in tool_sql:
             card.sql = tool_sql[use_id]
-        _fill_card(card, block)
 
 
 def describe_card(card: QueryCard) -> str:

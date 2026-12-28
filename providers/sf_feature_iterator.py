@@ -686,7 +686,7 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
                             raw = next_result[idx]
                             attribute = (
                                 None if raw is None
-                                else self._attributes_converters[idx](raw)
+                                else self._attributes_converters[attr_idx](raw)
                             )
                             f.setAttribute(attr_idx, attribute)
                     else:
