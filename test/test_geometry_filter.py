@@ -587,6 +587,17 @@ class TestSpatialPredicateHelper(unittest.TestCase):
             sql, f"ST_DWITHIN(GEOM, TO_GEOGRAPHY({lit}), 100.5)"
         )
 
+    def test_dwithin_geometry_uses_st_distance(self):
+        # Snowflake's ST_DWITHIN only accepts GEOGRAPHY; GEOMETRY needs ST_DISTANCE.
+        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
+        sql = self.mod.build_spatial_predicate(
+            "GEOM", lit, "GEOMETRY", 0, predicate="ST_DWITHIN", distance=50
+        )
+        self.assertEqual(
+            sql, f"ST_DISTANCE(GEOM, ST_GEOMETRYFROMWKT({lit})) <= 50.0"
+        )
+        self.assertNotIn("ST_DWITHIN", sql)
+
     def test_dwithin_requires_positive_distance(self):
         lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
         for bad in (None, 0, -1, "x"):

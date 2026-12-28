@@ -104,6 +104,9 @@ def build_spatial_predicate(
             raise ValueError(
                 "ST_DWITHIN requires a Distance greater than zero."
             )
+        if (geo_column_type or "").upper() == "GEOMETRY":
+            # ST_DWITHIN only accepts GEOGRAPHY; GEOMETRY uses planar distance.
+            return f"ST_DISTANCE({left}, {right}) <= {dist}"
         return f"ST_DWITHIN({left}, {right}, {dist})"
 
     return f"{pred}({left}, {right})"
